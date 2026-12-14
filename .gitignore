@@ -1,0 +1,8 @@
+.env
+*.db
+*.db.bak
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.ruff_cache/
