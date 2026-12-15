@@ -290,6 +290,28 @@ class EconomyBot(commands.Bot):
         if not self.owner_lock_done:
             self.owner_lock_done = True
             await self.lock_owner_commands_everywhere()
+        await self.report_recovered_backup()
+
+    async def report_recovered_backup(self) -> None:
+        """Tell the owners that the last run ended without publishing its economy."""
+        saved = self.backups.recovered_at
+        if saved is None:
+            return
+        self.backups.recovered_at = None
+        note = (
+            f"The last run didn't shut down cleanly. I restored the economy saved {saved}."
+        )
+        try:
+            owners = await self.owner_user_ids()
+        except discord.HTTPException:
+            log.warning("Could not reach Discord to report the recovered backup")
+            return
+        for owner_id in sorted(owners):
+            try:
+                user = self.get_user(int(owner_id)) or await self.fetch_user(int(owner_id))
+                await user.send(note)
+            except (discord.HTTPException, ValueError):
+                log.warning("Could not tell owner %s about the recovered backup", owner_id)
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         if self.owner_lock_done:

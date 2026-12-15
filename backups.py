@@ -1,10 +1,11 @@
-"""Shared economy over git.
+"""A private git history of the economy, plus a crash marker.
 
-The database lives in a private repo. On startup a device compares its live
-file with the repo's shared branch and keeps the copy that was saved last: a
-device that was stopped cleanly picks up the other device's progress, a device
-that crashed keeps its own. The older copy is never deleted - it stays in that
-device's branch, so a wrong guess is always recoverable.
+Every run keeps a copy of the database in the backup folder: written when the
+bot starts and refreshed while it runs. A clean shutdown publishes that copy to
+the private repo and then deletes it, so the file is still there on the next
+start exactly when the last run never got to publish - a crash, or a push that
+failed. That leftover copy holds the newest economy, so it is restored (with a
+warning) instead of being replaced by the shared one.
 
 Snapshots go through SQLite's backup API, so WAL contents are included and a
 half-written file can never be committed. Every git problem is only a warning:
@@ -27,7 +28,7 @@ from pathlib import Path
 log = logging.getLogger("economy.backup")
 
 SNAPSHOT_NAME = "economy.db"
-PUSHED_FILE = ".last-push"
+SHARED_BRANCH = "economy"
 AUTHOR_NAME = "Economy Bot Backup"
 AUTHOR_EMAIL = "backup@localhost"
 GIT_TIMEOUT = 45
@@ -42,13 +43,14 @@ class BackupRepo:
         directory: str,
         remote: str = "",
         branch: str = "",
-        shared: str = "economy",
+        shared: str = SHARED_BRANCH,
     ) -> None:
         self.db_path = db_path
         self.directory = Path(directory)
         self.remote = remote.strip()
         self.branch = branch.strip() or f"backup/{_host()}"
-        self.shared = shared.strip() or "economy"
+        self.shared = shared.strip() or SHARED_BRANCH
+        self.recovered_at: str | None = None
         self._fingerprint: str | None = None
         self._busy = asyncio.Lock()
 
@@ -61,19 +63,20 @@ class BackupRepo:
         return f"origin/{self.shared}"
 
     @property
-    def pushed_path(self) -> Path:
-        return self.directory / PUSHED_FILE
+    def has_backup(self) -> bool:
+        """True when the last run never got to publish its economy."""
+        return self.snapshot_path.exists()
 
     async def startup(self) -> None:
-        """Load the shared economy, unless this device's copy is the newest one."""
+        """Recover a leftover backup, load the shared economy, then keep our own."""
         async with self._busy:
             try:
                 await asyncio.to_thread(self._startup)
             except Exception as exc:  # noqa: BLE001 - sharing must never stop the bot
-                log.warning("Could not load the shared economy: %s", exc)
+                log.warning("Could not prepare the economy backup: %s", exc)
 
     async def shutdown(self) -> None:
-        """Save the final state and publish it."""
+        """Publish the final state, then clear the crash marker."""
         async with self._busy:
             try:
                 await asyncio.to_thread(self._save, "shutdown", True)
@@ -90,58 +93,54 @@ class BackupRepo:
 
     def _startup(self) -> None:
         self._ensure_repo()
-        local_time = _saved_at(self.db_path)
-        if local_time is not None:
-            self._copy()
-            self._commit("startup")
-            self._push_branch(self.branch)
-        head = self._fetch_shared()
-        if head is not None and self._shared_is_news(head, local_time):
-            self._take_shared()
-            self._commit("pulled the shared economy")
-            log.info("Loaded the shared economy from %s", head[:8])
-        elif local_time is not None:
-            log.info("Kept this device's economy, saved %s", _stamp(local_time))
-        if local_time is not None or head is not None:
-            self._push()
+        if self.has_backup:
+            self._recover()
+            return
+        self._save_snapshot("startup")
+        if self._take_shared():
+            self._commit("loaded the shared economy")
+            log.info("Loaded the shared economy from GitHub")
 
-    def _shared_is_news(self, head: str, local_time: float | None) -> bool:
-        """True when the shared branch holds something this device has not seen."""
-        if local_time is None:
-            return True
-        if self._last_pushed() == head:
-            return False
-        return self._remote_time() >= local_time
-
-    def _last_pushed(self) -> str:
-        try:
-            return self.pushed_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
+    def _recover(self) -> None:
+        self.recovered_at = _stamp(os.path.getmtime(self.snapshot_path))
+        self._install(self.snapshot_path)
+        self._commit("restored the backup from the last run")
+        log.warning(
+            "The last run never published its economy; restored the backup saved %s",
+            self.recovered_at,
+        )
 
     def _save(self, label: str, force: bool) -> None:
-        if not os.path.exists(self.db_path):
-            return
         self._ensure_repo()
-        self._copy()
+        if not self._copy():
+            return
         if not force and _fingerprint(self.snapshot_path) == self._fingerprint:
             return
         self._commit(label)
-        self._push()
+        published = self._push()
+        if label == "shutdown" and (published or not self.remote):
+            self.snapshot_path.unlink(missing_ok=True)
+
+    def _save_snapshot(self, label: str) -> bool:
+        if not self._copy():
+            return False
+        self._commit(label)
+        return True
 
     def _ensure_repo(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
-        fresh = not (self.directory / ".git").exists()
-        if fresh:
-            self._git("init", "-q")
-            self._git("symbolic-ref", "HEAD", f"refs/heads/{self.branch}")
-        ignore = self.directory / ".gitignore"
-        if not ignore.exists():
-            ignore.write_text(f"{PUSHED_FILE}\n", encoding="utf-8")
-        if self.remote and (fresh or not self._git("remote").stdout.strip()):
+        if (self.directory / ".git").exists():
+            if self.remote and not self._git("remote").stdout.strip():
+                self._git("remote", "add", "origin", self.remote)
+            return
+        self._git("init", "-q")
+        self._git("symbolic-ref", "HEAD", f"refs/heads/{self.branch}")
+        if self.remote:
             self._git("remote", "add", "origin", self.remote)
 
-    def _copy(self) -> None:
+    def _copy(self) -> bool:
+        if not os.path.exists(self.db_path):
+            return False
         source = sqlite3.connect(self.db_path)
         try:
             target = sqlite3.connect(self.snapshot_path)
@@ -151,12 +150,25 @@ class BackupRepo:
                 target.close()
         finally:
             source.close()
+        return True
 
-    def _take_shared(self) -> None:
-        result = self._git("checkout", self.shared_ref, "--", SNAPSHOT_NAME)
-        if result.returncode:
-            raise RuntimeError(_last_line(result.stderr))
+    def _take_shared(self) -> bool:
+        if not self.remote:
+            return False
+        refspec = f"+refs/heads/{self.shared}:refs/remotes/{self.shared_ref}"
+        fetched = self._git("fetch", "-q", "origin", refspec)
+        if fetched.returncode:
+            if "couldn't find remote ref" not in fetched.stderr:
+                log.warning(
+                    "Could not fetch the shared economy: %s", _last_line(fetched.stderr)
+                )
+            return False
+        checkout = self._git("checkout", self.shared_ref, "--", SNAPSHOT_NAME)
+        if checkout.returncode:
+            log.warning("Could not load the shared economy: %s", _last_line(checkout.stderr))
+            return False
         self._install(self.snapshot_path)
+        return True
 
     def _install(self, snapshot: Path) -> None:
         live = Path(self.db_path)
@@ -166,22 +178,6 @@ class BackupRepo:
         incoming = live.with_name(f"{live.name}.incoming")
         shutil.copyfile(snapshot, incoming)
         os.replace(incoming, live)
-
-    def _fetch_shared(self) -> str | None:
-        if not self.remote:
-            return None
-        refspec = f"+refs/heads/{self.shared}:refs/remotes/{self.shared_ref}"
-        if self._git("fetch", "-q", "origin", refspec).returncode:
-            return None
-        head = self._git("rev-parse", self.shared_ref).stdout.strip()
-        return head or None
-
-    def _remote_time(self) -> float:
-        shown = self._git("log", "-1", "--format=%ct", self.shared_ref)
-        try:
-            return float(shown.stdout.strip())
-        except ValueError:
-            return 0.0
 
     def _commit(self, label: str) -> None:
         self._git("add", "--", SNAPSHOT_NAME)
@@ -201,20 +197,12 @@ class BackupRepo:
             return
         self._fingerprint = _fingerprint(self.snapshot_path)
 
-    def _push(self) -> None:
-        if not self.remote:
-            return
-        if not self._push_refs(force=True, branches=(self.branch, self.shared)):
-            return
-        head = self._git("rev-parse", "HEAD").stdout.strip()
-        self.pushed_path.write_text(head, encoding="utf-8")
-
-    def _push_branch(self, branch: str) -> bool:
-        return self._push_refs(force=False, branches=(branch,))
-
-    def _push_refs(self, force: bool, branches: tuple[str, ...]) -> bool:
+    def _push(self) -> bool:
         if not self.remote:
             return False
+        return self._push_refs(force=True, branches=(self.branch, self.shared))
+
+    def _push_refs(self, force: bool, branches: tuple[str, ...]) -> bool:
         head = self._git("rev-parse", "HEAD").stdout.strip()
         refs = [f"{head}:refs/heads/{branch}" for branch in branches]
         args = ["push", "-q", "-u", "origin", *refs]
@@ -251,16 +239,6 @@ class BackupRepo:
         if self.remote.startswith(("git@", "ssh://")) and "GIT_SSH_COMMAND" not in os.environ:
             env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
         return env
-
-
-def _saved_at(db_path: str) -> float | None:
-    """When this device last wrote the live file, WAL included."""
-    stamps = [
-        os.path.getmtime(path)
-        for path in (db_path, f"{db_path}-wal")
-        if os.path.exists(path)
-    ]
-    return max(stamps) if stamps else None
 
 
 def _stamp(timestamp: float) -> str:

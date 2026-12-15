@@ -3657,6 +3657,34 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(subjects[0].startswith("shutdown"))
         await self.bot.db.connect()
 
+    async def test_a_recovered_backup_is_reported_to_the_owner(self):
+        self.bot.backups.recovered_at = "2026-12-15 17:31:56"
+        sent: list[str] = []
+
+        class Owner:
+            id = 7
+
+            async def send(self, text: str) -> None:
+                sent.append(text)
+
+        owner = Owner()
+        self.bot.owner_user_ids = mock.AsyncMock(return_value={"7"})
+        self.bot.get_user = lambda user_id: owner
+
+        await self.bot.report_recovered_backup()
+        await self.bot.report_recovered_backup()
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("2026-12-15 17:31:56", sent[0])
+
+    async def test_a_clean_start_reports_nothing(self):
+        self.bot.backups.recovered_at = None
+        self.bot.owner_user_ids = mock.AsyncMock(return_value={"7"})
+
+        await self.bot.report_recovered_backup()
+
+        self.bot.owner_user_ids.assert_not_awaited()
+
     async def test_owner_group_is_hidden_from_non_administrators(self):
         hidden = discord.Permissions(administrator=True)
         self.assertEqual(self.owner_cog.owner.default_permissions, hidden)

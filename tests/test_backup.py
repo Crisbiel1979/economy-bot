@@ -1,7 +1,6 @@
-"""Tests for the git-backed database: backups, sharing, and crash recovery."""
+"""Tests for the git-backed economy: backups, crash recovery, and sharing."""
 
 import asyncio
-import os
 import sqlite3
 import subprocess
 import tempfile
@@ -46,6 +45,14 @@ async def commits(directory: Path) -> list[str]:
     return (await git(directory, "log", "--format=%s")).splitlines()
 
 
+def _cash(path: Path, user_id: int = 10) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute("SELECT cash FROM users WHERE user_id = ?", (user_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
 class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -53,35 +60,86 @@ class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
         self.db_path = self.root / "live.db"
         self.db = Database(str(self.db_path))
         await self.db.connect()
+        await self.db.adjust(10, cash=0)
         self.repo = backups.BackupRepo(str(self.db_path), str(self.root / "backups"))
 
     async def asyncTearDown(self):
         await self.db.close()
         self._tmp.cleanup()
 
-    async def test_startup_commits_the_database_file(self):
+    async def test_startup_keeps_a_backup_of_the_database(self):
         await self.repo.startup()
 
+        self.assertTrue(self.repo.has_backup)
         self.assertTrue((await commits(self.repo.directory))[0].startswith("startup"))
-        self.assertTrue((self.repo.directory / backups.SNAPSHOT_NAME).exists())
+        self.assertEqual(_cash(self.repo.snapshot_path), config.STARTING_CASH)
 
-    async def test_shutdown_commits_the_new_balance(self):
+    async def test_a_clean_shutdown_without_a_remote_clears_the_backup(self):
         await self.repo.startup()
         await self.db.adjust(10, cash=250)
+        await self.db.close()
+
         await self.repo.shutdown()
 
-        subjects = await commits(self.repo.directory)
-        self.assertEqual(len(subjects), 2)
-        self.assertTrue(subjects[0].startswith("shutdown"))
-        self.assertTrue(subjects[1].startswith("startup"))
-        self.assertEqual(_cash(self.repo.snapshot_path, 10), config.STARTING_CASH + 250)
+        self.assertFalse(self.repo.has_backup)
+        self.assertTrue((await commits(self.repo.directory))[0].startswith("shutdown"))
+        stored = await git_bytes(self.repo.directory, "show", f"HEAD:{backups.SNAPSHOT_NAME}")
+        kept = self.root / "kept.db"
+        kept.write_bytes(stored)
+        self.assertEqual(_cash(kept), config.STARTING_CASH + 250)
 
-    async def test_wal_rows_that_are_not_checkpointed_still_reach_the_snapshot(self):
-        await self.db.adjust(10, cash=99)
+    async def test_a_shutdown_that_cannot_publish_keeps_the_backup(self):
+        repo = backups.BackupRepo(
+            str(self.db_path),
+            str(self.root / "offline"),
+            remote=str(self.root / "does-not-exist"),
+        )
+        await repo.startup()
+        await self.db.close()
 
+        with self.assertLogs("economy.backup", level="WARNING") as captured:
+            await repo.shutdown()
+
+        self.assertTrue(repo.has_backup, "the economy is not published, so keep it")
+        self.assertIn("Saved locally", captured.output[0])
+
+    async def test_a_crash_leaves_the_backup_and_the_next_start_restores_it(self):
         await self.repo.startup()
+        await self.db.adjust(10, cash=999)
+        await self.repo.autosave()
+        await self.db.close()
+        crashed = sqlite3.connect(self.db_path)
+        crashed.execute("UPDATE users SET cash = 1 WHERE user_id = 10")
+        crashed.commit()
+        crashed.close()
 
-        self.assertEqual(_cash(self.repo.snapshot_path, 10), config.STARTING_CASH + 99)
+        with self.assertLogs("economy.backup", level="WARNING") as captured:
+            await self.repo.startup()
+
+        self.assertIn("restored the backup", captured.output[0])
+        self.assertIsNotNone(self.repo.recovered_at)
+        self.assertEqual(_cash(self.db_path), config.STARTING_CASH + 999)
+        await self.db.connect()
+
+    async def test_the_warning_says_when_the_backup_was_saved(self):
+        await self.repo.startup()
+        await self.db.close()
+
+        with self.assertLogs("economy.backup", level="WARNING") as captured:
+            await self.repo.startup()
+
+        self.assertIn(self.repo.recovered_at, captured.output[0])
+        self.assertRegex(self.repo.recovered_at, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+        await self.db.connect()
+
+    async def test_startup_without_a_database_creates_no_backup(self):
+        missing = self.root / "missing.db"
+        repo = backups.BackupRepo(str(missing), str(self.root / "fresh"))
+
+        await repo.startup()
+
+        self.assertFalse(repo.has_backup)
+        self.assertFalse(missing.exists())
 
     async def test_autosave_skips_an_unchanged_file(self):
         await self.repo.startup()
@@ -98,20 +156,7 @@ class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
         await self.repo.autosave()
 
         self.assertTrue((await commits(self.repo.directory))[0].startswith("autosave"))
-        self.assertEqual(_cash(self.repo.snapshot_path, 10), config.STARTING_CASH + 77)
-
-    async def test_a_failed_push_is_logged_but_keeps_the_commit(self):
-        repo = backups.BackupRepo(
-            str(self.db_path),
-            str(self.root / "offline"),
-            remote=str(self.root / "does-not-exist"),
-        )
-
-        with self.assertLogs("economy.backup", level="WARNING") as captured:
-            await repo.startup()
-
-        self.assertIn("Saved locally", captured.output[0])
-        self.assertEqual(len(await commits(repo.directory)), 1)
+        self.assertEqual(_cash(self.repo.snapshot_path), config.STARTING_CASH + 77)
 
     async def test_git_missing_only_warns(self):
         with (
@@ -120,7 +165,7 @@ class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.repo.startup()
 
-        self.assertIn("Could not load the shared economy", captured.output[0])
+        self.assertIn("Could not prepare the economy backup", captured.output[0])
 
     async def test_the_branch_is_named_after_this_device(self):
         await self.repo.startup()
@@ -131,16 +176,14 @@ class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_installing_a_snapshot_throws_away_a_stale_wal(self):
-        await self.db.adjust(10, cash=42)
         await self.repo.startup()
         await self.db.close()
-        live = Path(self.db_path)
-        Path(f"{live}-wal").write_bytes(b"stale")
+        Path(f"{self.db_path}-wal").write_bytes(b"stale")
 
         self.repo._install(self.repo.snapshot_path)
 
-        self.assertFalse(Path(f"{live}-wal").exists())
-        self.assertEqual(_cash(live, 10), config.STARTING_CASH + 42)
+        self.assertFalse(Path(f"{self.db_path}-wal").exists())
+        self.assertEqual(_cash(self.db_path), config.STARTING_CASH)
         await self.db.connect()
 
 
@@ -162,6 +205,7 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
     async def device(self, name: str) -> tuple[Database, backups.BackupRepo]:
         db = Database(str(self.root / f"{name}.db"))
         await db.connect()
+        await db.adjust(10, cash=0)
         self.devices.append(db)
         repo = backups.BackupRepo(
             str(db.path),
@@ -171,140 +215,103 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         )
         return db, repo
 
-    def age(self, db: Database, seconds: float) -> None:
-        past = os.path.getmtime(db.path) - seconds
-        for suffix in ("", "-wal", "-shm"):
-            path = Path(f"{db.path}{suffix}")
-            if path.exists():
-                os.utime(path, (past, past))
-
-    async def start(self, db: Database, repo: backups.BackupRepo, age: float = 0.0) -> None:
-        """Boot like the bot does: pull while the file is closed, then connect."""
+    async def start(self, db: Database, repo: backups.BackupRepo) -> None:
+        """Boot like the bot does: restore or pull while the file is closed."""
         await db.close()
-        if age:
-            self.age(db, age)
         await repo.startup()
         await db.connect()
 
     async def stop(self, db: Database, repo: backups.BackupRepo) -> None:
-        """Stop like the bot does: close the file, then publish it."""
+        """Stop like the bot does: close the file, publish it, drop the backup."""
         await db.close()
         await repo.shutdown()
 
     async def shared_cash(self, user_id: int = 10) -> int:
-        reader = backups.BackupRepo(
-            str(self.root / "reader.db"),
-            str(self.root / "reader-backups"),
-            remote=str(self.remote),
-            branch="backup/reader",
+        blob = await git_bytes(
+            self.remote, "show", f"{backups.SHARED_BRANCH}:{backups.SNAPSHOT_NAME}"
         )
-        with mock.patch.object(reader, "_push"):
-            await reader.startup()
-        return _cash(reader.snapshot_path, user_id)
+        path = self.root / "shared.db"
+        path.write_bytes(blob)
+        return _cash(path, user_id)
 
-    async def test_second_device_loads_the_first_devices_economy(self):
+    async def test_a_clean_shutdown_publishes_the_economy(self):
         pc, pc_repo = await self.device("pc")
         await pc.adjust(10, cash=5000)
+        await pc_repo.startup()
+
+        await self.stop(pc, pc_repo)
+
+        self.assertFalse(pc_repo.has_backup)
+        self.assertEqual(await self.shared_cash(), config.STARTING_CASH + 5000)
+
+    async def test_a_new_device_loads_the_shared_economy(self):
+        pc, pc_repo = await self.device("pc")
+        await pc.adjust(10, cash=5000)
+        await pc_repo.startup()
         await self.stop(pc, pc_repo)
 
         phone, phone_repo = await self.device("phone")
-        await self.start(phone, phone_repo, age=3600)
+        await self.start(phone, phone_repo)
 
         self.assertEqual((await phone.get_user(10))["cash"], config.STARTING_CASH + 5000)
-        self.assertEqual(_cash(Path(phone.path), 10), config.STARTING_CASH + 5000)
+        self.assertEqual(_cash(Path(phone.path)), config.STARTING_CASH + 5000)
 
-    async def test_a_device_that_crashed_keeps_its_own_newer_economy(self):
-        pc, pc_repo = await self.device("pc")
-        await pc.adjust(10, cash=100)
-        await self.stop(pc, pc_repo)
-
-        phone, phone_repo = await self.device("phone")
-        await phone.adjust(10, cash=9000)
-        await self.start(phone, phone_repo, age=-3600)
-
-        self.assertEqual(_cash(Path(phone.path), 10), config.STARTING_CASH + 9000)
-        self.assertEqual(await self.shared_cash(), config.STARTING_CASH + 9000)
-
-    async def test_the_pulled_copy_replaces_the_shared_economy(self):
-        pc, pc_repo = await self.device("pc")
-        await pc.adjust(10, cash=1234)
-        await self.stop(pc, pc_repo)
-
-        phone, phone_repo = await self.device("phone")
-        await phone.adjust(10, cash=1)
-        await self.start(phone, phone_repo, age=3600)
-        await self.stop(phone, phone_repo)
-
-        self.assertEqual(_cash(Path(phone.path), 10), config.STARTING_CASH + 1234)
-        self.assertEqual(await self.shared_cash(), config.STARTING_CASH + 1234)
-
-    async def test_the_local_state_stays_in_the_repo_before_a_pull(self):
+    async def test_the_local_state_is_kept_in_history_before_a_pull(self):
         pc, pc_repo = await self.device("pc")
         await pc.adjust(10, cash=4321)
+        await pc_repo.startup()
         await self.stop(pc, pc_repo)
 
         phone, phone_repo = await self.device("phone")
         await phone.adjust(10, cash=10)
-        await self.start(phone, phone_repo, age=3600)
+        await self.start(phone, phone_repo)
 
         subjects = await commits(phone_repo.directory)
-        self.assertTrue(any(subject.startswith("startup") for subject in subjects))
-        self.assertTrue(subjects[0].startswith("pulled the shared economy"))
-        kept = await git_bytes(phone_repo.directory, "show", "HEAD~1:economy.db")
+        self.assertTrue(subjects[0].startswith("loaded the shared economy"))
+        kept = await git_bytes(phone_repo.directory, "show", f"HEAD~1:{backups.SNAPSHOT_NAME}")
         kept_path = self.root / "kept.db"
         kept_path.write_bytes(kept)
-        self.assertEqual(_cash(kept_path, 10), config.STARTING_CASH + 10)
+        self.assertEqual(_cash(kept_path), config.STARTING_CASH + 10)
 
-    async def test_the_pre_pull_state_is_published_before_the_pull(self):
-        pc, pc_repo = await self.device("pc")
-        await pc.adjust(10, cash=4321)
-        await self.stop(pc, pc_repo)
-
+    async def test_a_leftover_backup_wins_over_the_shared_economy(self):
         phone, phone_repo = await self.device("phone")
-        await phone.adjust(10, cash=10)
-        await self.start(phone, phone_repo, age=3600)
+        await phone.adjust(10, cash=9000)
+        await phone_repo.startup()
+        await phone_repo.autosave()
+        await phone.close()
+        self.devices.remove(phone)
 
-        kept = await git_bytes(self.remote, "show", "backup/phone~1:economy.db")
-        kept_path = self.root / "remote-kept.db"
-        kept_path.write_bytes(kept)
-        self.assertEqual(_cash(kept_path, 10), config.STARTING_CASH + 10)
-
-    async def test_restarting_the_same_device_does_not_pull_its_own_work_back(self):
         pc, pc_repo = await self.device("pc")
-        await pc.adjust(10, cash=55)
+        await pc.adjust(10, cash=100)
+        await pc_repo.startup()
         await self.stop(pc, pc_repo)
-        self.devices.remove(pc)
 
-        again = backups.BackupRepo(
-            str(pc.path),
-            str(self.root / "pc-backups"),
-            remote=str(self.remote),
-            branch="backup/pc",
-        )
-        await again.startup()
+        with self.assertLogs("economy.backup", level="WARNING"):
+            await phone_repo.startup()
 
-        subjects = await commits(again.directory)
-        self.assertFalse([line for line in subjects if line.startswith("pulled")])
-        self.assertEqual(_cash(Path(pc.path), 10), config.STARTING_CASH + 55)
+        self.assertEqual(_cash(Path(phone.path)), config.STARTING_CASH + 9000)
+        self.assertNotEqual(await self.shared_cash(), config.STARTING_CASH + 9000)
 
-    async def test_a_second_device_never_pushes_its_old_data_over_a_pull(self):
+    async def test_starting_never_overwrites_the_shared_economy(self):
         pc, pc_repo = await self.device("pc")
         await pc.adjust(10, cash=5000)
+        await pc_repo.startup()
         await self.stop(pc, pc_repo)
 
         phone, phone_repo = await self.device("phone")
-        await self.start(phone, phone_repo, age=3600)
-        await self.stop(phone, phone_repo)
+        await self.start(phone, phone_repo)
 
         self.assertEqual(await self.shared_cash(), config.STARTING_CASH + 5000)
 
+    async def test_autosave_publishes_while_the_bot_runs(self):
+        pc, pc_repo = await self.device("pc")
+        await pc_repo.startup()
+        await pc.adjust(10, cash=77)
 
-def _cash(path: Path, user_id: int) -> int:
-    conn = sqlite3.connect(path)
-    try:
-        return conn.execute("SELECT cash FROM users WHERE user_id = ?", (user_id,)).fetchone()[0]
-    finally:
-        conn.close()
+        await pc_repo.autosave()
+
+        self.assertTrue(pc_repo.has_backup)
+        self.assertEqual(await self.shared_cash(), config.STARTING_CASH + 77)
 
 
 class BranchNameTests(unittest.TestCase):
@@ -326,11 +333,11 @@ class GitEnvironmentTests(unittest.TestCase):
     def test_ssh_remotes_fail_instead_of_prompting(self):
         repo = backups.BackupRepo("x.db", "dir", remote="git@example.com:r.git")
 
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(backups.os.environ, {}, clear=True):
             self.assertIn("BatchMode=yes", repo._git_env()["GIT_SSH_COMMAND"])
 
     def test_a_custom_ssh_command_is_left_alone(self):
         repo = backups.BackupRepo("x.db", "dir", remote="git@example.com:r.git")
 
-        with mock.patch.dict(os.environ, {"GIT_SSH_COMMAND": "ssh -p 2222"}):
+        with mock.patch.dict(backups.os.environ, {"GIT_SSH_COMMAND": "ssh -p 2222"}):
             self.assertEqual(repo._git_env()["GIT_SSH_COMMAND"], "ssh -p 2222")
