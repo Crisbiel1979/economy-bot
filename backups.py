@@ -229,6 +229,7 @@ class BackupRepo:
                 _last_line(result.stderr),
             )
             return False
+        log.info("Published %s", ", ".join(branches))
         return True
 
     def _git(self, *args: str) -> subprocess.CompletedProcess[str]:

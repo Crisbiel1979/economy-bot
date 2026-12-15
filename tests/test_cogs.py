@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -4219,6 +4220,18 @@ class SlowReplyTests(unittest.IsolatedAsyncioTestCase):
             and record["embed"].title == "⏳ Loading database"
         ]
 
+    def quiet_watcher(self, interaction: FakeInteraction) -> asyncio.Task:
+        """Track a command whose placeholder can never fire during this test."""
+        config.SLOW_REPLY_AFTER = 10
+        utils.watch_interaction(interaction)
+        return next(iter(utils._pending.values())).task
+
+    async def stop_watcher(self, watcher: asyncio.Task) -> None:
+        config.SLOW_REPLY_AFTER = 0.01
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
+
     async def test_a_slow_command_loads_first_and_is_then_taken_over_by_the_reply(self):
         interaction = self.ix()
         utils.watch_interaction(interaction)
@@ -4239,7 +4252,7 @@ class SlowReplyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_quick_command_is_left_alone(self):
         interaction = self.ix()
-        utils.watch_interaction(interaction)
+        watcher = self.quiet_watcher(interaction)
 
         embed = utils.base_embed("💰 Balance", "Wallet: 500")
         await utils.send(interaction, embed)
@@ -4250,6 +4263,7 @@ class SlowReplyTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(len(interaction.sent), 1, "the placeholder must never appear")
         self.assertEqual(utils._pending, {})
+        await self.stop_watcher(watcher)
 
     async def test_a_private_reply_drops_the_public_placeholder(self):
         interaction = self.ix()
