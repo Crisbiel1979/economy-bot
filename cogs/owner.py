@@ -1766,15 +1766,25 @@ class Owner(commands.Cog):
         """
         started = time.monotonic()
         shown = 0
+        painted = -1
         interval = max(0.1, config.HIJACK_REFRESH)
+        deadline = interval
         while shown < len(text):
-            left = moments[-1] - (time.monotonic() - started)
-            await asyncio.sleep(min(interval, max(left, 0.0)))
+            target = min(deadline, moments[-1])
+            await asyncio.sleep(max(target - (time.monotonic() - started), 0.0))
             elapsed = time.monotonic() - started
             while shown < len(moments) and moments[shown] <= elapsed:
                 shown += 1
-            body = text if shown == len(text) else f"{text[:shown]}{HIJACK_CURSOR}"
-            await message.edit(content=body)
+            if shown == len(text):
+                await message.edit(content=text)
+                return
+            if elapsed < deadline:
+                continue
+            if shown != painted:
+                await message.edit(content=f"{text[:shown]}{HIJACK_CURSOR}")
+                painted = shown
+            while deadline <= elapsed:
+                deadline += interval
 
     @app_commands.command(name="hijack", description="Make the bot post whatever you want in this channel")
     @app_commands.describe(
