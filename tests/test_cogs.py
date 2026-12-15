@@ -3657,6 +3657,41 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(subjects[0].startswith("shutdown"))
         await self.bot.db.connect()
 
+    async def test_the_shutdown_command_is_owner_only(self):
+        with self.assertLogs("economy.owner", level="INFO") as captured:
+            ix = await self.call(self.owner_cog, "shutdown", self.as_bob())
+
+        self.assertEqual(ix.sent[0]["kind"], "response")
+        self.assertTrue(ix.sent[0]["ephemeral"])
+        self.assertIn("owner only", ix.last_embed.description.lower())
+        self.assertIn("allowed=False", captured.output[-1])
+        self.assertFalse(self.bot._backup_done)
+
+    async def test_the_shutdown_command_saves_the_economy_before_stopping(self):
+        with self.assertLogs("economy.owner", level="INFO") as captured:
+            ix = await self.call(self.owner_cog, "shutdown", self.as_alice())
+
+        self.assertEqual(ix.sent[0]["kind"], "response")
+        self.assertTrue(ix.sent[0]["ephemeral"])
+        self.assertIn("shutting down", ix.last_embed.title.lower())
+        self.assertIn("saving the economy and closing the bot", captured.output[-1])
+        self.assertTrue(self.bot._backup_done)
+        self.assertFalse(self.bot.backups.has_backup)
+
+        subjects = (
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "log", "--format=%s"],
+                cwd=self.bot.backups.directory,
+                capture_output=True,
+                encoding="utf-8",
+                text=True,
+                check=True,
+            )
+        ).stdout.splitlines()
+        self.assertTrue(subjects[0].startswith("shutdown"))
+        await self.bot.db.connect()
+
     async def test_a_recovered_backup_is_reported_to_the_owner(self):
         self.bot.backups.recovered_at = "2026-12-15 17:31:56"
         sent: list[str] = []

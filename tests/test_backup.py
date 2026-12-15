@@ -79,9 +79,11 @@ class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
         await self.db.adjust(10, cash=250)
         await self.db.close()
 
-        await self.repo.shutdown()
+        with self.assertLogs("economy.backup", level="INFO") as captured:
+            await self.repo.shutdown()
 
         self.assertFalse(self.repo.has_backup)
+        self.assertIn("set BACKUP_GIT_REMOTE", "\n".join(captured.output))
         self.assertTrue((await commits(self.repo.directory))[0].startswith("shutdown"))
         stored = await git_bytes(self.repo.directory, "show", f"HEAD:{backups.SNAPSHOT_NAME}")
         kept = self.root / "kept.db"
@@ -102,6 +104,7 @@ class BackupRepoTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(repo.has_backup, "the economy is not published, so keep it")
         self.assertIn("Saved locally", captured.output[0])
+        self.assertIn("backup stays for the next start", "\n".join(captured.output))
 
     async def test_a_crash_leaves_the_backup_and_the_next_start_restores_it(self):
         await self.repo.startup()
@@ -239,9 +242,11 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         await pc.adjust(10, cash=5000)
         await pc_repo.startup()
 
-        await self.stop(pc, pc_repo)
+        with self.assertLogs("economy.backup", level="INFO") as captured:
+            await self.stop(pc, pc_repo)
 
         self.assertFalse(pc_repo.has_backup)
+        self.assertIn("published and the local backup was cleared", "\n".join(captured.output))
         self.assertEqual(await self.shared_cash(), config.STARTING_CASH + 5000)
 
     async def test_a_new_device_loads_the_shared_economy(self):

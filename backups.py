@@ -113,13 +113,22 @@ class BackupRepo:
     def _save(self, label: str, force: bool) -> None:
         self._ensure_repo()
         if not self._copy():
+            log.warning("Could not read %s, so it was not backed up", self.db_path)
             return
         if not force and _fingerprint(self.snapshot_path) == self._fingerprint:
             return
         self._commit(label)
         published = self._push()
-        if label == "shutdown" and (published or not self.remote):
+        if label != "shutdown":
+            return
+        if published or not self.remote:
             self.snapshot_path.unlink(missing_ok=True)
+        if not self.remote:
+            log.info("The economy is saved locally; set BACKUP_GIT_REMOTE to publish it")
+        elif published:
+            log.info("The economy is published and the local backup was cleared")
+        else:
+            log.warning("The economy is not published; the backup stays for the next start")
 
     def _save_snapshot(self, label: str) -> bool:
         if not self._copy():

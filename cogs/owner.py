@@ -1126,6 +1126,40 @@ class Owner(commands.Cog):
             f"size={bytes_text(location['size'])}"
         )
 
+    # ---------------------------------------------------------------- control
+
+    @owner.command(
+        name="shutdown",
+        description="Save and publish the economy, then stop the bot",
+    )
+    async def shutdown(self, interaction: discord.Interaction) -> None:
+        allowed = await allows_owner(interaction)
+
+        def report(message: str) -> None:
+            log.info(
+                "SHUTDOWN used by %s: allowed=%s message=%s",
+                interaction.user,
+                allowed,
+                message,
+            )
+
+        if not allowed:
+            message = "🔒 This is an owner only command."
+            await deny(interaction, message)
+            report(message)
+            return
+
+        await send(
+            interaction,
+            base_embed(
+                "💾 Shutting down",
+                "Saving and publishing the economy first. Wait for the bot to go offline.",
+            ),
+            ephemeral=True,
+        )
+        report("saving the economy and closing the bot")
+        await self.bot.close()
+
     # ---------------------------------------------------------------- money
 
     @owner.command(name="give-money", description="Mint buebs into someone's wallet or bank")
