@@ -3631,6 +3631,31 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(subjects[0].startswith("shutdown"))
         await self.bot.db.connect()
 
+    async def test_the_autosave_loop_publishes_while_the_bot_runs(self):
+        original = config.AUTOSAVE_SECONDS
+        config.AUTOSAVE_SECONDS = 0.05
+        try:
+            self.bot._autosave_task = asyncio.create_task(self.bot._autosave_loop())
+            await asyncio.sleep(0.2)
+            await self.bot.close()
+        finally:
+            config.AUTOSAVE_SECONDS = original
+
+        subjects = (
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "log", "--format=%s"],
+                cwd=self.bot.backups.directory,
+                capture_output=True,
+                encoding="utf-8",
+                text=True,
+                check=True,
+            )
+        ).stdout.splitlines()
+        self.assertTrue(any(subject.startswith("autosave") for subject in subjects))
+        self.assertTrue(subjects[0].startswith("shutdown"))
+        await self.bot.db.connect()
+
     async def test_owner_group_is_hidden_from_non_administrators(self):
         hidden = discord.Permissions(administrator=True)
         self.assertEqual(self.owner_cog.owner.default_permissions, hidden)

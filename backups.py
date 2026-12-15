@@ -30,7 +30,7 @@ SNAPSHOT_NAME = "economy.db"
 PUSHED_FILE = ".last-push"
 AUTHOR_NAME = "Economy Bot Backup"
 AUTHOR_EMAIL = "backup@localhost"
-GIT_TIMEOUT = 120
+GIT_TIMEOUT = 45
 
 
 class BackupRepo:
