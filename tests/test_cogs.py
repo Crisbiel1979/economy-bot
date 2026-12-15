@@ -552,6 +552,9 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.bot = botmod.EconomyBot()
         self.bot.db = Database(str(Path(self._tmp.name) / "cogs.db"))
         await self.bot.db.connect()
+        self.bot.backups = botmod.BackupRepo(
+            self.bot.db.path, str(Path(self._tmp.name) / "backups")
+        )
         for cog in botmod.COGS:
             await self.bot.load_extension(cog)
 
@@ -3606,6 +3609,15 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.close()
 
         self.assertTrue(bearer.closed)
+        await self.bot.db.connect()
+
+    async def test_shutdown_snapshots_the_database_only_once(self):
+        with self.assertLogs("economy.backup", level="INFO") as captured:
+            await self.bot.close()
+            await self.bot.close()
+
+        snapshots = [line for line in captured.output if "Database backup committed" in line]
+        self.assertEqual(len(snapshots), 1)
         await self.bot.db.connect()
 
     async def test_owner_group_is_hidden_from_non_administrators(self):

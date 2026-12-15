@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
+from backups import BackupRepo
 from database import Database
 from utils import send, watch_interaction
 
@@ -86,11 +87,17 @@ class EconomyBot(commands.Bot):
             allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
         )
         self.db = Database(config.DB_PATH)
+        self.backups = BackupRepo(
+            config.DB_PATH,
+            config.BACKUP_DIR,
+            remote=config.BACKUP_GIT_REMOTE,
+        )
         self.owner_lock_done = False
         self._lock_owner_ids: set[str] | None = None
         self._lock_command_ids: dict[str, str] | None = None
         self._bearer_http: aiohttp.ClientSession | None = None
         self._bearer: tuple[str, float] | None = None
+        self._backup_done = False
 
     def bearer_session(self) -> aiohttp.ClientSession:
         """The session used for Bearer-token calls (Discord rejects bot tokens there)."""
@@ -254,6 +261,7 @@ class EconomyBot(commands.Bot):
                 )
 
     async def setup_hook(self) -> None:
+        await self.backups.snapshot("startup")
         await self.db.connect()
         for cog in COGS:
             await self.load_extension(cog)
@@ -288,6 +296,9 @@ class EconomyBot(commands.Bot):
 
     async def close(self) -> None:
         await self.db.close()
+        if not self._backup_done:
+            self._backup_done = True
+            await self.backups.snapshot("shutdown")
         if self._bearer_http is not None:
             await self._bearer_http.close()
         await super().close()

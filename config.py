@@ -10,6 +10,8 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "")
 TEST_GUILD_ID = int(os.getenv("DISCORD_TEST_GUILD_ID", "0") or 0) or None
 DB_PATH = os.getenv("DB_PATH", "economy.db")
+BACKUP_DIR = os.getenv("BACKUP_DIR", "backups/data")
+BACKUP_GIT_REMOTE = os.getenv("BACKUP_GIT_REMOTE", "")
 
 OWNER_IDS: set[int] = {
     int(part.strip())
