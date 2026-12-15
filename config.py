@@ -12,6 +12,8 @@ TEST_GUILD_ID = int(os.getenv("DISCORD_TEST_GUILD_ID", "0") or 0) or None
 DB_PATH = os.getenv("DB_PATH", "economy.db")
 BACKUP_DIR = os.getenv("BACKUP_DIR", "backups/data")
 BACKUP_GIT_REMOTE = os.getenv("BACKUP_GIT_REMOTE", "")
+BACKUP_SHARED_BRANCH = os.getenv("BACKUP_SHARED_BRANCH", "economy")
+AUTOSAVE_SECONDS = max(0, int(os.getenv("AUTOSAVE_SECONDS", "300") or 0))
 
 OWNER_IDS: set[int] = {
     int(part.strip())

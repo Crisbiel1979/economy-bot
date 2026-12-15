@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -3612,12 +3613,22 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.db.connect()
 
     async def test_shutdown_snapshots_the_database_only_once(self):
-        with self.assertLogs("economy.backup", level="INFO") as captured:
-            await self.bot.close()
-            await self.bot.close()
+        await self.bot.close()
+        await self.bot.close()
 
-        snapshots = [line for line in captured.output if "Database backup committed" in line]
-        self.assertEqual(len(snapshots), 1)
+        subjects = (
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "log", "--format=%s"],
+                cwd=self.bot.backups.directory,
+                capture_output=True,
+                encoding="utf-8",
+                text=True,
+                check=True,
+            )
+        ).stdout.splitlines()
+        self.assertEqual(len(subjects), 1)
+        self.assertTrue(subjects[0].startswith("shutdown"))
         await self.bot.db.connect()
 
     async def test_owner_group_is_hidden_from_non_administrators(self):

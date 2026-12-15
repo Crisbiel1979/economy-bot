@@ -91,6 +91,7 @@ class EconomyBot(commands.Bot):
             config.DB_PATH,
             config.BACKUP_DIR,
             remote=config.BACKUP_GIT_REMOTE,
+            shared=config.BACKUP_SHARED_BRANCH,
         )
         self.owner_lock_done = False
         self._lock_owner_ids: set[str] | None = None
@@ -98,6 +99,8 @@ class EconomyBot(commands.Bot):
         self._bearer_http: aiohttp.ClientSession | None = None
         self._bearer: tuple[str, float] | None = None
         self._backup_done = False
+        self._autosave_task: asyncio.Task | None = None
+        self._autosave_stop = asyncio.Event()
 
     def bearer_session(self) -> aiohttp.ClientSession:
         """The session used for Bearer-token calls (Discord rejects bot tokens there)."""
@@ -261,8 +264,10 @@ class EconomyBot(commands.Bot):
                 )
 
     async def setup_hook(self) -> None:
-        await self.backups.snapshot("startup")
+        await self.backups.startup()
         await self.db.connect()
+        if config.AUTOSAVE_SECONDS > 0:
+            self._autosave_task = asyncio.create_task(self._autosave_loop())
         for cog in COGS:
             await self.load_extension(cog)
             log.info("Loaded %s", cog)
@@ -295,13 +300,27 @@ class EconomyBot(commands.Bot):
             watch_interaction(interaction)
 
     async def close(self) -> None:
+        if self._autosave_task is not None:
+            self._autosave_stop.set()
+            await self._autosave_task
+            self._autosave_task = None
         await self.db.close()
         if not self._backup_done:
             self._backup_done = True
-            await self.backups.snapshot("shutdown")
+            await self.backups.shutdown()
         if self._bearer_http is not None:
             await self._bearer_http.close()
         await super().close()
+
+    async def _autosave_loop(self) -> None:
+        """Push mid-run progress so a crash costs minutes instead of a session."""
+        while not self._autosave_stop.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._autosave_stop.wait(), timeout=config.AUTOSAVE_SECONDS
+                )
+            except TimeoutError:
+                await self.backups.autosave()
 
     async def member_ids(self, guild_id: int) -> list[int]:
         """Every non-bot member of a guild, pulled over REST (no members intent needed)."""
