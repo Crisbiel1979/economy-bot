@@ -200,6 +200,90 @@ class MechanicsTests(unittest.TestCase):
         self.assertFalse(mechanics.is_jailed(row, ts=1600))
         self.assertEqual(mechanics.jail_remaining(row, ts=1400), 100)
 
+    # ------------------------------------------------------------------ fish
+
+    def test_fish_table_and_drops_are_well_formed(self):
+        total = mechanics.FISH_MISS["chance"] + sum(
+            catch["chance"] for catch in mechanics.FISH_CATCHES
+        )
+        self.assertAlmostEqual(total, 1.0)
+        for catch in mechanics.FISH_CATCHES:
+            self.assertGreaterEqual(catch["low"], 0)
+            self.assertLess(catch["low"], catch["high"])
+        for item_id, chance in mechanics.FISH_ITEM_DROPS:
+            self.assertIn(item_id, config.ITEMS)
+            self.assertGreater(chance, 0)
+        self.assertAlmostEqual(
+            sum(chance for _, chance in mechanics.FISH_ITEM_DROPS), 0.174
+        )
+
+    def test_fish_catches_land_in_their_ranges_and_can_miss(self):
+        rng = random.Random(11)
+        seen = set()
+        misses = 0
+        for _ in range(3000):
+            catch = mechanics.fish_catch(rng)
+            seen.add(catch["key"])
+            if not catch["caught"]:
+                misses += 1
+                self.assertEqual(catch["coins"], 0)
+                self.assertEqual(catch["tier"], "Miss")
+            else:
+                self.assertGreater(catch["coins"], 0)
+        self.assertGreater(misses, 0)
+        self.assertIn("boot", seen)
+        self.assertIn("minnow", seen)
+
+    def test_fish_bait_never_misses_and_trident_favours_rare_catches(self):
+        rng = random.Random(12)
+        for _ in range(1000):
+            catch = mechanics.fish_catch(rng, bait=True)
+            self.assertTrue(catch["caught"])
+            self.assertNotEqual(catch["tier"], "Miss")
+
+        rares = {"Rare", "Epic", "Legendary", "Mythical", "Secret"}
+
+        def rare_ratio(trident: bool) -> float:
+            rng = random.Random(13)
+            catches = 4000
+            rare = 0
+            for _ in range(catches):
+                catch = mechanics.fish_catch(rng, trident=trident)
+                if catch["caught"] and catch["tier"] in rares:
+                    rare += 1
+            return rare / catches
+
+        self.assertGreater(rare_ratio(True), rare_ratio(False))
+
+    def test_fish_kraken_jackpot_and_gear_payout(self):
+        catch = mechanics.fish_catch(jackpot=True)
+        self.assertEqual(catch["name"], "Kraken")
+        self.assertEqual(catch["tier"], "Secret")
+        self.assertEqual(catch["coins"], mechanics.FISH_KRAKEN_JACKPOT)
+        self.assertTrue(catch["caught"])
+
+        self.assertEqual(mechanics.fish_payout(100), 100)
+        self.assertEqual(mechanics.fish_payout(100, net=True), 125)
+        self.assertEqual(mechanics.fish_payout(100, trident=True), 200)
+        self.assertEqual(mechanics.fish_payout(100, net=True, trident=True), 225)
+
+    def test_fish_item_drops_return_known_gear_or_nothing(self):
+        rng = random.Random(14)
+        seen = set()
+        for _ in range(2000):
+            drop = mechanics.fish_item_drop(rng)
+            if drop is not None:
+                self.assertIn(drop, config.ITEMS)
+                seen.add(drop)
+        self.assertIn("worm_bait", seen)
+
+        class FixedRoll:
+            def random(self) -> float:
+                return 0.25
+
+        self.assertIsNone(mechanics.fish_item_drop(FixedRoll()))
+        self.assertEqual(mechanics.fish_item_drop(FixedRoll(), trident=True), "coffee")
+
 
 class UtilsTests(unittest.TestCase):
     def test_parse_amount(self):
@@ -666,6 +750,14 @@ class LegacyMigrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await db.get_user(1))["rigged_gamble"], 1)
             await db.adjust(1, cash=-10, rigged_gamble=0)
             self.assertEqual((await db.get_user(1))["rigged_gamble"], 0)
+            self.assertEqual(
+                (row["last_fish"], row["bait_charges"], row["fish_jackpot"]), (0, 0, 0)
+            )
+            await db.update_user(1, last_fish=123, bait_charges=2, fish_jackpot=1)
+            row = await db.get_user(1)
+            self.assertEqual(
+                (row["last_fish"], row["bait_charges"], row["fish_jackpot"]), (123, 2, 1)
+            )
         finally:
             await db.close()
             tmp.cleanup()

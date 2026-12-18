@@ -66,6 +66,10 @@ class Economy(commands.Cog):
             status += f"\n🍀 Lucky Charm charges: **{row['luck_charges']}**"
         if row["rigged_gamble"]:
             status += "\n🎲 Loaded Dice - your next gamble can't lose"
+        if row["bait_charges"] > 0:
+            status += f"\n🪱 Bait charges: **{row['bait_charges']}**"
+        if row["fish_jackpot"]:
+            status += "\n🐙 Kraken summoned - your next `/fish` is a jackpot"
 
         embed = base_embed(f"{target.display_name}'s money", color=BLUE)
         embed.set_thumbnail(url=target.display_avatar.url)
@@ -87,12 +91,19 @@ class Economy(commands.Cog):
         except ValueError as exc:
             await deny(interaction, str(exc))
             return
-        tax = mechanics.deposit_tax(row["bank"], value)
+        raw_tax = mechanics.deposit_tax(row["bank"], value)
+        vip = await self.db.get_item_qty(interaction.user.id, "vip_card") > 0
+        tax = 0 if vip else raw_tax
         banked = value - tax
         await self.db.adjust(interaction.user.id, cash=-value, bank=banked)
-        tax_line = (
-            f"\n🏦 Bank tax ({int(mechanics.BANK_TAX_RATE * 100)}%): **-{coins(tax)}**" if tax else ""
-        )
+        if tax:
+            tax_line = (
+                f"\n🏦 Bank tax ({int(mechanics.BANK_TAX_RATE * 100)}%): **-{coins(tax)}**"
+            )
+        elif vip and raw_tax:
+            tax_line = "\n💳 VIP Card waived the bank tax."
+        else:
+            tax_line = ""
         await send(
             interaction,
             success_embed(
@@ -201,6 +212,64 @@ class Economy(commands.Cog):
             )
         await send(interaction, embed)
 
+    # ---------------------------------------------------------------- fish
+
+    @app_commands.command(name="fish", description="Cast a line and reel in buebs, fish and gear")
+    async def fish(self, interaction: discord.Interaction) -> None:
+        user_id = interaction.user.id
+        row = await self._row(user_id)
+        if not await jail_guard(interaction, row, "fish"):
+            return
+        if not await cooldown_guard(interaction, row, "last_fish", config.FISH_COOLDOWN, "/fish"):
+            return
+
+        inventory = await self.db.get_inventory(user_id)
+        net = inventory.get("fishing_net", 0) > 0
+        trident = inventory.get("poseidon_trident", 0) > 0
+        bait = row["bait_charges"] > 0
+        jackpot = bool(row["fish_jackpot"])
+        catch = mechanics.fish_catch(bait=bait, trident=trident, jackpot=jackpot)
+
+        fields: dict[str, int] = {"last_fish": mechanics.now_ts()}
+        if bait and not jackpot:
+            fields["bait_charges"] = row["bait_charges"] - 1
+        if jackpot:
+            fields["fish_jackpot"] = 0
+
+        if not catch["caught"]:
+            await self.db.update_user(user_id, **fields)
+            embed = base_embed(
+                "🎣 Nothing on the hook",
+                "An old boot surfaces, then slips back under. Try again in "
+                f"**{humanize(config.FISH_COOLDOWN)}**.",
+                GOLD,
+            )
+            await send(interaction, embed)
+            return
+
+        payout = mechanics.fish_payout(catch["coins"], net=net, trident=trident)
+        dropped = mechanics.fish_item_drop(trident=trident)
+        new_row = await self.db.adjust(user_id, cash=payout, **fields)
+        if dropped:
+            await self.db.add_item(user_id, dropped, 1)
+
+        colors = {"Secret": SECRET, "Mythical": PURPLE, "Legendary": GOLD, "Epic": GOLD}
+        color = colors.get(catch["tier"], BLUE)
+        lines = [
+            f"{catch['emoji']} You reeled in a **{catch['tier']} {catch['name']}**.",
+            f"The dock pays {coins(payout)}.",
+        ]
+        if trident:
+            lines.append("🔱 Poseidon's Trident doubled the haul and drew in rarer fish.")
+        elif net:
+            lines.append("🕸️ Your Fishing Net added +25%.")
+        if dropped:
+            drop = config.ITEMS[dropped]
+            lines.append(f"🎁 You also fished up a {drop['emoji']} **{drop['name']}**!")
+        lines.append(f"Wallet: **{new_row['cash']:,}**")
+        embed = base_embed("🎣 Catch hauled in", "\n".join(lines), color)
+        await send(interaction, embed)
+
     # ---------------------------------------------------------------- shop
 
     @app_commands.command(name="shop", description="Browse items that give you an edge")
@@ -208,7 +277,7 @@ class Economy(commands.Cog):
         embed = base_embed(
             "🛒 Black Market",
             "Buy with `/buy <item> <qty>` - flip things back with `/sell` (at a cut).\n"
-            "Mythical and Secret gear never goes on sale - watch `/auction`.",
+            "Mythical and Secret gear never goes on sale - reel some in at `/fish` or watch `/auction`.",
             GOLD,
         )
         for item in config.ITEMS.values():
@@ -238,7 +307,7 @@ class Economy(commands.Cog):
         if tier:
             await deny(
                 interaction,
-                f"{tier} items never go on sale - win them at `/auction` or ask the owner.",
+                f"{tier} items never go on sale - reel them in at `/fish`, win them at `/auction` or ask the owner.",
             )
             return
         total = meta["price"] * qty
@@ -335,7 +404,7 @@ class Economy(commands.Cog):
         tier = config.rarity(meta)
         if tier is not None:
             kind = tier
-            source = "Never sold at `/shop` - win one at `/auction` or ask the bot owner for it."
+            source = "Never sold at `/shop` - reel one in at `/fish`, win it at `/auction` or ask the bot owner for it."
         else:
             kind = "Consumable" if meta["usable"] else "Auto-equips"
             source = f"Sold at `/shop` - `/buy {item_id} <qty>` costs {coins(meta['price'])} each."
@@ -462,6 +531,82 @@ class Economy(commands.Cog):
             )
             return
 
+        if item_id == "coffee":
+            remaining = mechanics.cooldown_remaining(row, "last_fish", config.FISH_COOLDOWN)
+            if remaining <= 0:
+                await deny(interaction, "`/fish` is already ready - drink it after your next cast.")
+                return
+            await self.db.remove_item(user_id, item_id, 1)
+            await self.db.update_user(user_id, last_fish=row["last_fish"] - remaining // 2)
+            await send(
+                interaction,
+                success_embed(
+                    "Wide awake",
+                    f"☕ Your `/fish` cooldown dropped from **{humanize(remaining)}** to "
+                    f"**{humanize(remaining - remaining // 2)}**.",
+                ),
+            )
+            return
+
+        if item_id == "worm_bait":
+            await self.db.remove_item(user_id, item_id, 1)
+            charges = row["bait_charges"] + mechanics.FISH_BAIT_CHARGES
+            await self.db.update_user(user_id, bait_charges=charges)
+            await send(
+                interaction,
+                success_embed(
+                    "Bait on the hook",
+                    f"🪱 Your next **{mechanics.FISH_BAIT_CHARGES}** `/fish` casts are guaranteed "
+                    f"bites. Charges: **{charges}**",
+                ),
+            )
+            return
+
+        if item_id == "moonwater_vial":
+            await self.db.remove_item(user_id, item_id, 1)
+            charges = row["bait_charges"] + mechanics.FISH_MOONWATER_CHARGES
+            await self.db.update_user(
+                user_id,
+                last_daily=0,
+                last_work=0,
+                last_fish=0,
+                last_gamble=0,
+                last_crime=0,
+                last_rob=0,
+                last_heist=0,
+                bait_charges=charges,
+            )
+            await send(
+                interaction,
+                success_embed(
+                    "Moonwater splash",
+                    "🌙 Every cooldown is gone - and your next "
+                    f"**{mechanics.FISH_MOONWATER_CHARGES}** `/fish` casts are guaranteed bites. "
+                    f"Charges: **{charges}**",
+                ),
+            )
+            return
+
+        if item_id == "kraken_scale":
+            if row["fish_jackpot"]:
+                await deny(
+                    interaction,
+                    "The kraken is already circling - spend that `/fish` cast before calling another.",
+                )
+                return
+            await self.db.remove_item(user_id, item_id, 1)
+            await self.db.update_user(user_id, fish_jackpot=1)
+            await send(
+                interaction,
+                base_embed(
+                    "The kraken stirs",
+                    "🐙 One cast is claimed by the deep: your next `/fish` is a guaranteed "
+                    f"**{coins(mechanics.FISH_KRAKEN_JACKPOT)}** jackpot.",
+                    SECRET,
+                ),
+            )
+            return
+
         if item_id == "phoenix_feather":
             await self.db.remove_item(user_id, item_id, 1)
             await self.db.update_user(user_id, jailed_until=0, jail_strikes=0)
@@ -495,6 +640,7 @@ class Economy(commands.Cog):
                 user_id,
                 last_daily=0,
                 last_work=0,
+                last_fish=0,
                 last_gamble=0,
                 last_crime=0,
                 last_rob=0,
@@ -504,8 +650,8 @@ class Economy(commands.Cog):
                 interaction,
                 success_embed(
                     "Time rewritten",
-                    "⏳ Every cooldown is gone - `/daily`, `/work`, `/crime`, `/rob` and "
-                    "`/heist` are all ready again.",
+                    "⏳ Every cooldown is gone - `/daily`, `/work`, `/fish`, `/crime`, "
+                    "`/rob` and `/heist` are all ready again.",
                 ),
             )
             return

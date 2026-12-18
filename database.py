@@ -31,10 +31,16 @@ USER_COLUMNS = {
     "jail_strikes",
     "luck_charges",
     "rigged_gamble",
+    "last_fish",
+    "bait_charges",
+    "fish_jackpot",
 }
 
 NEW_USER_COLUMNS = {
     "rigged_gamble": "INTEGER NOT NULL DEFAULT 0",
+    "last_fish": "INTEGER NOT NULL DEFAULT 0",
+    "bait_charges": "INTEGER NOT NULL DEFAULT 0",
+    "fish_jackpot": "INTEGER NOT NULL DEFAULT 0",
 }
 
 SCHEMA = """
@@ -52,7 +58,10 @@ CREATE TABLE IF NOT EXISTS users (
     jailed_until INTEGER NOT NULL DEFAULT 0,
     jail_strikes INTEGER NOT NULL DEFAULT 0,
     luck_charges INTEGER NOT NULL DEFAULT 0,
-    rigged_gamble INTEGER NOT NULL DEFAULT 0
+    rigged_gamble INTEGER NOT NULL DEFAULT 0,
+    last_fish    INTEGER NOT NULL DEFAULT 0,
+    bait_charges INTEGER NOT NULL DEFAULT 0,
+    fish_jackpot INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS inventory (

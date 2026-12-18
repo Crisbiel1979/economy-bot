@@ -1442,6 +1442,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             1,
             last_daily=now,
             last_work=now,
+            last_fish=now,
             last_gamble=now,
             last_crime=now,
             last_rob=now,
@@ -1451,7 +1452,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         ix = await self.call(self.economy, "use", self.as_alice(), item=choice("time_turner"))
         self.assertFalse(ix.denied, ix.last_embed.description)
         row = await self.bot.db.get_user(1)
-        for key in ("last_daily", "last_work", "last_gamble", "last_crime", "last_rob", "last_heist"):
+        for key in ("last_daily", "last_work", "last_fish", "last_gamble", "last_crime", "last_rob", "last_heist"):
             self.assertEqual(row[key], 0, key)
         self.assertEqual(await self.bot.db.get_item_qty(1, "time_turner"), 0)
 
@@ -1511,6 +1512,274 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             row["cash"],
             (config.STARTING_CASH, config.STARTING_CASH + 100, config.STARTING_CASH + 250),
         )
+
+    async def test_new_normal_items_are_sold_in_the_shop(self):
+        ix = await self.call(self.economy, "shop", self.as_alice())
+        names = [field.name for field in ix.last_embed.fields]
+        for want in ("Hot Coffee", "Worm Bait", "Fishing Net"):
+            self.assertTrue(any(want in name for name in names), names)
+
+        await self.bot.db.adjust(1, cash=2000)
+        cash = (await self.bot.db.get_user(1))["cash"]
+        ix = await self.call(self.economy, "buy", self.as_alice(), item=choice("fishing_net"), qty=1)
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "fishing_net"), 1)
+        self.assertEqual(
+            (await self.bot.db.get_user(1))["cash"],
+            cash - config.ITEMS["fishing_net"]["price"],
+        )
+        self.assertEqual(mechanics.sell_price("fishing_net"), 900)
+        self.assertEqual(mechanics.sell_price("coffee"), 150)
+        self.assertEqual(mechanics.sell_price("worm_bait"), 175)
+
+    async def test_new_tiered_items_stay_out_of_the_shop(self):
+        ix = await self.call(self.economy, "shop", self.as_alice())
+        names = [field.name for field in ix.last_embed.fields]
+        for hidden in ("Moonwater Vial", "Poseidon", "Kraken Scale", "VIP Card"):
+            self.assertFalse(any(hidden in name for name in names), names)
+
+        await self.bot.db.adjust(1, cash=1_000_000)
+        for item_id, tier, color in (
+            ("moonwater_vial", "Mythical", utils.PURPLE),
+            ("poseidon_trident", "Mythical", utils.PURPLE),
+            ("kraken_scale", "Secret", utils.SECRET),
+            ("vip_card", "Secret", utils.SECRET),
+        ):
+            self.assertEqual(config.rarity(config.ITEMS[item_id]), tier)
+            ix = await self.call(self.economy, "item_info", self.as_alice(), item=choice(item_id))
+            fields = {f.name: f.value for f in ix.last_embed.fields}
+            self.assertEqual(fields["Type"], tier)
+            self.assertEqual(ix.last_embed.color.value, color)
+            self.assertIn("`/fish`", fields["How to get it"])
+            self.assertIn("Never sold", fields["How to get it"])
+
+            cash = (await self.bot.db.get_user(1))["cash"]
+            ix = await self.call(self.economy, "buy", self.as_alice(), item=choice(item_id), qty=1)
+            self.assertTrue(ix.denied)
+            self.assertEqual(await self.bot.db.get_item_qty(1, item_id), 0)
+            self.assertEqual((await self.bot.db.get_user(1))["cash"], cash)
+
+            await self.bot.db.add_item(1, item_id, 1)
+            ix = await self.call(self.economy, "sell", self.as_alice(), item=choice(item_id))
+            self.assertFalse(ix.denied, ix.last_embed.description)
+            self.assertIn("holds its full value", ix.last_embed.description)
+            self.assertEqual(
+                (await self.bot.db.get_user(1))["cash"],
+                cash + config.ITEMS[item_id]["price"],
+            )
+
+    async def test_coffee_halves_the_fish_cooldown(self):
+        await self.bot.db.add_item(1, "coffee", 1)
+        ix = await self.call(self.economy, "use", self.as_alice(), item=choice("coffee"))
+        self.assertTrue(ix.denied, "nothing to cut when /fish is ready")
+        self.assertEqual(await self.bot.db.get_item_qty(1, "coffee"), 1)
+
+        now = mechanics.now_ts()
+        await self.bot.db.update_user(1, last_fish=now - (config.FISH_COOLDOWN - 200))
+        before = (await self.bot.db.get_user(1))["last_fish"]
+        ix = await self.call(self.economy, "use", self.as_alice(), item=choice("coffee"))
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        self.assertIn("Wide awake", ix.last_embed.title)
+        after = await self.bot.db.get_user(1)
+        self.assertIn(before - after["last_fish"], (99, 100))
+        remaining = mechanics.cooldown_remaining(after, "last_fish", config.FISH_COOLDOWN)
+        self.assertTrue(95 <= remaining <= 105, remaining)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "coffee"), 0)
+
+    async def test_worm_bait_stocks_three_guaranteed_bites(self):
+        await self.bot.db.add_item(1, "worm_bait", 1)
+        ix = await self.call(self.economy, "use", self.as_alice(), item=choice("worm_bait"))
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        row = await self.bot.db.get_user(1)
+        self.assertEqual(row["bait_charges"], mechanics.FISH_BAIT_CHARGES)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "worm_bait"), 0)
+
+        ix = await self.call(self.economy, "balance", self.as_alice())
+        status = next((f.value for f in ix.last_embed.fields if f.name == "Status"), "")
+        self.assertIn("Bait charges: **3**", status)
+
+        await self.bot.db.add_item(1, "worm_bait", 1)
+        await self.call(self.economy, "use", self.as_alice(), item=choice("worm_bait"))
+        self.assertEqual(
+            (await self.bot.db.get_user(1))["bait_charges"], 2 * mechanics.FISH_BAIT_CHARGES
+        )
+
+    async def test_moonwater_vial_clears_every_cooldown_and_stocks_bait(self):
+        now = mechanics.now_ts()
+        await self.bot.db.get_user(1)
+        await self.bot.db.update_user(
+            1,
+            last_daily=now,
+            last_work=now,
+            last_fish=now,
+            last_gamble=now,
+            last_crime=now,
+            last_rob=now,
+            last_heist=now,
+        )
+        await self.bot.db.add_item(1, "moonwater_vial", 1)
+        ix = await self.call(self.economy, "use", self.as_alice(), item=choice("moonwater_vial"))
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        row = await self.bot.db.get_user(1)
+        for key in (
+            "last_daily",
+            "last_work",
+            "last_fish",
+            "last_gamble",
+            "last_crime",
+            "last_rob",
+            "last_heist",
+        ):
+            self.assertEqual(row[key], 0, key)
+        self.assertEqual(row["bait_charges"], mechanics.FISH_MOONWATER_CHARGES)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "moonwater_vial"), 0)
+
+    async def test_kraken_scale_arms_one_jackpot_cast(self):
+        await self.bot.db.add_item(1, "kraken_scale", 1)
+        ix = await self.call(self.economy, "use", self.as_alice(), item=choice("kraken_scale"))
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        self.assertEqual(ix.last_embed.color.value, utils.SECRET)
+        row = await self.bot.db.get_user(1)
+        self.assertEqual(row["fish_jackpot"], 1)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "kraken_scale"), 0)
+
+        await self.bot.db.add_item(1, "kraken_scale", 1)
+        ix = await self.call(self.economy, "use", self.as_alice(), item=choice("kraken_scale"))
+        self.assertTrue(ix.denied, "one jackpot is already armed")
+        self.assertEqual(await self.bot.db.get_item_qty(1, "kraken_scale"), 1)
+
+        ix = await self.call(self.economy, "balance", self.as_alice())
+        status = next((f.value for f in ix.last_embed.fields if f.name == "Status"), "")
+        self.assertIn("Kraken summoned", status)
+
+        start = row["cash"]
+        with mock.patch.object(mechanics, "fish_item_drop", return_value=None):
+            ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        self.assertIn("Secret Kraken", ix.last_embed.description)
+        self.assertIn(f"{mechanics.FISH_KRAKEN_JACKPOT:,}", ix.last_embed.description)
+        after = await self.bot.db.get_user(1)
+        self.assertEqual(after["fish_jackpot"], 0)
+        self.assertEqual(after["cash"], start + mechanics.FISH_KRAKEN_JACKPOT)
+
+    async def test_vip_card_waives_the_bank_tax_while_owned(self):
+        await self.bot.db.add_item(1, "vip_card", 1)
+        await self.bot.db.adjust(1, cash=2000)
+        ix = await self.call(self.economy, "deposit", self.as_alice(), amount="1000")
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        row = await self.bot.db.get_user(1)
+        self.assertEqual(row["cash"], config.STARTING_CASH + 1000)
+        self.assertEqual(row["bank"], 1000)
+        self.assertIn("VIP Card waived the bank tax", ix.last_embed.description)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "vip_card"), 1)
+
+        await self.bot.db.adjust(1, cash=2000)
+        await self.bot.db.remove_item(1, "vip_card", 1)
+        ix = await self.call(self.economy, "deposit", self.as_alice(), amount="1000")
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        row = await self.bot.db.get_user(1)
+        self.assertEqual(row["bank"], 1000 + 1000 - mechanics.bank_tax(1000))
+        self.assertIn("Bank tax", ix.last_embed.description)
+
+    # ------------------------------------------------------------------ fish
+
+    def fish_roll(self, *, tier="Common", name="Minnow", coins=100, caught=True):
+        return {
+            "key": "test",
+            "name": name,
+            "emoji": "🐟",
+            "tier": tier,
+            "coins": coins,
+            "caught": caught,
+        }
+
+    async def test_fish_catches_pays_starts_cooldown_and_blocks_jail(self):
+        self.assertIn("/fish", "\n".join(body for _, body in botmod.HELP_SECTIONS))
+        ix = FakeInteraction(self.guild, self.alice)
+        await botmod.help_command.callback(ix)
+        self.assertIn("/fish", "".join(f.value for f in ix.last_embed.fields))
+
+        await self.jailed(self.alice, seconds=300)
+        ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertTrue(ix.denied)
+        self.assertIn("jail", ix.last_embed.description.lower())
+        await self.bot.db.update_user(1, jailed_until=0)
+
+        caught = self.fish_roll()
+        before = mechanics.now_ts()
+        with mock.patch.object(mechanics, "fish_catch", return_value=caught) as rolled, mock.patch.object(
+            mechanics, "fish_item_drop", return_value=None
+        ):
+            ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        self.assertIn("Common Minnow", ix.last_embed.description)
+        self.assertIn("100", ix.last_embed.description)
+        self.assertEqual(
+            rolled.call_args.kwargs, {"bait": False, "trident": False, "jackpot": False}
+        )
+        row = await self.bot.db.get_user(1)
+        self.assertEqual(row["cash"], config.STARTING_CASH + 100)
+        self.assertGreaterEqual(row["last_fish"], before)
+
+        ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertTrue(ix.denied)
+        self.assertIn("/fish", ix.last_embed.description)
+
+    async def test_fish_miss_costs_nothing_but_uses_the_cast(self):
+        miss = self.fish_roll(tier="Miss", name="Old Boot", coins=0, caught=False)
+        with mock.patch.object(mechanics, "fish_catch", return_value=miss), mock.patch.object(
+            mechanics, "fish_item_drop", return_value=None
+        ):
+            ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertFalse(ix.denied, ix.last_embed.description)
+        self.assertEqual(ix.last_embed.title, "🎣 Nothing on the hook")
+        self.assertIn("An old boot surfaces", ix.last_embed.description)
+        row = await self.bot.db.get_user(1)
+        self.assertEqual(row["cash"], config.STARTING_CASH)
+        self.assertGreater(row["last_fish"], 0)
+
+    async def test_fish_gear_adds_payout_and_drops_items(self):
+        catch = self.fish_roll(tier="Rare", name="Tuna", coins=200)
+        await self.bot.db.add_item(1, "fishing_net", 1)
+        with mock.patch.object(mechanics, "fish_catch", return_value=catch), mock.patch.object(
+            mechanics, "fish_item_drop", return_value="worm_bait"
+        ):
+            ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertIn("250", ix.last_embed.description)
+        self.assertIn("Fishing Net added +25%", ix.last_embed.description)
+        self.assertIn("Worm Bait", ix.last_embed.description)
+        self.assertEqual(await self.bot.db.get_item_qty(1, "worm_bait"), 1)
+        self.assertEqual((await self.bot.db.get_user(1))["cash"], config.STARTING_CASH + 250)
+
+        await self.bot.db.update_user(1, last_fish=0)
+        await self.bot.db.add_item(1, "poseidon_trident", 1)
+        with mock.patch.object(mechanics, "fish_catch", return_value=catch) as rolled, mock.patch.object(
+            mechanics, "fish_item_drop", return_value=None
+        ):
+            ix = await self.call(self.economy, "fish", self.as_alice())
+        self.assertTrue(rolled.call_args.kwargs["trident"])
+        self.assertIn("450", ix.last_embed.description)
+        self.assertIn("Poseidon's Trident doubled the haul", ix.last_embed.description)
+        self.assertEqual((await self.bot.db.get_user(1))["cash"], config.STARTING_CASH + 250 + 450)
+
+    async def test_fish_spends_one_bait_charge_per_cast(self):
+        await self.bot.db.get_user(1)
+        await self.bot.db.update_user(1, bait_charges=2)
+        catch = self.fish_roll(tier="Uncommon", name="Salmon", coins=120)
+        with mock.patch.object(mechanics, "fish_catch", return_value=catch) as rolled, mock.patch.object(
+            mechanics, "fish_item_drop", return_value=None
+        ):
+            await self.call(self.economy, "fish", self.as_alice())
+            self.assertTrue(rolled.call_args.kwargs["bait"])
+            self.assertEqual((await self.bot.db.get_user(1))["bait_charges"], 1)
+            await self.bot.db.update_user(1, last_fish=0)
+            await self.call(self.economy, "fish", self.as_alice())
+            self.assertTrue(rolled.call_args.kwargs["bait"])
+            self.assertEqual((await self.bot.db.get_user(1))["bait_charges"], 0)
+            await self.bot.db.update_user(1, last_fish=0)
+            await self.call(self.economy, "fish", self.as_alice())
+            self.assertFalse(rolled.call_args.kwargs["bait"])
+        self.assertEqual((await self.bot.db.get_user(1))["bait_charges"], 0)
 
     # ------------------------------------------------------------------ auction
 
@@ -1948,14 +2217,21 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_reset_cooldowns(self):
         now = mechanics.now_ts()
         await self.bot.db.get_user(1)
-        await self.bot.db.update_user(1, last_daily=now, last_work=now, last_gamble=now)
+        await self.bot.db.update_user(1, last_daily=now, last_work=now, last_fish=now, last_gamble=now)
         ix = await self.call(
             self.owner_cog, "reset_cooldowns", self.as_alice(), user=FakeMember(self.alice)
         )
         self.assertFalse(ix.denied, ix.last_embed.description)
         row = await self.bot.db.get_user(1)
-        for key in ("last_daily", "last_work", "last_gamble", "last_crime", "last_rob", "last_heist"):
+        for key in ("last_daily", "last_work", "last_fish", "last_gamble", "last_crime", "last_rob", "last_heist"):
             self.assertEqual(row[key], 0, key)
+
+    async def test_owner_reset_wipes_fish_state_too(self):
+        await self.bot.db.get_user(1)
+        await self.bot.db.update_user(1, bait_charges=3, fish_jackpot=1, last_fish=mechanics.now_ts())
+        await self.call(self.owner_cog, "reset", self.as_alice(), user=FakeMember(self.alice))
+        row = await self.bot.db.get_user(1)
+        self.assertEqual((row["last_fish"], row["bait_charges"], row["fish_jackpot"]), (0, 0, 0))
 
     async def test_hijack_is_owner_only(self):
         command = self.owner_cog.hijack
@@ -4003,6 +4279,248 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.owner_cog.reply_target)
         finally:
             config.HIJACK_TYPE_DELAY = original
+
+    def guild_channel(
+        self,
+        channel_id: int,
+        name: str,
+        *,
+        ctype=discord.ChannelType.text,
+        position: int = 0,
+    ) -> FakeChannel:
+        channel = FakeChannel(channel_id, name)
+        channel.type = ctype
+        channel.position = position
+        return channel
+
+    def channel_buttons(self, picker):
+        return [
+            child
+            for child in picker.children
+            if isinstance(child, self.owner_module.HijackChannelButton)
+        ]
+
+    def picker_page_button(self, picker, label: str):
+        return next(
+            child
+            for child in picker.children
+            if isinstance(child, self.owner_module.HijackPageButton) and child.label == label
+        )
+
+    async def test_hijack_channel_picker_lists_channels_and_posts_to_the_clicked_one(self):
+        general = self.guild_channel(501, "general", position=0)
+        voice = self.guild_channel(
+            502, "Lounge", ctype=discord.ChannelType.voice, position=1
+        )
+        category = self.guild_channel(
+            503, "Info", ctype=discord.ChannelType.category, position=0
+        )
+        self.guild.channels = [voice, category, general]
+        ix = self.as_alice()
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True), mock.patch.object(
+            config, "HIJACK_TYPE_DELAY", (0, 0)
+        ):
+            ix = await self.call(self.owner_cog, "hijack", ix, text="hello there")
+            self.assertEqual(ix.last["kind"], "response")
+            self.assertTrue(ix.last["ephemeral"])
+            self.assertIn("pick a channel", ix.last_embed.title)
+            picker = ix.last["view"]
+            self.assertEqual(picker.channels, [general, voice])
+            self.assertEqual(
+                [button.label for button in self.channel_buttons(picker)],
+                ["#general", "🔊 Lounge"],
+            )
+            self.assertEqual(ix.channel.sent, [], "nothing is posted until a channel is picked")
+            self.assertEqual(general.sent, [])
+
+            click = self.as_alice()
+            voice_button = next(
+                button for button in self.channel_buttons(picker) if button.channel is voice
+            )
+            await voice_button.callback(click)
+
+        self.assertEqual(voice.sent[-1]["content"], "hello there")
+        self.assertIsNone(voice.sent[-1]["reference"])
+        self.assertEqual(general.sent, [])
+        self.assertTrue(picker.done)
+        self.assertTrue(picker.is_finished())
+        self.assertEqual(picker.children, [])
+        self.assertEqual(click.last["kind"], "original.edit")
+        self.assertIn("Posted in <#502>", click.last_embed.description)
+
+        # a second delivery does nothing
+        before = len(voice.sent)
+        await picker.deliver(voice, self.as_alice())
+        self.assertEqual(len(voice.sent), before)
+
+    async def test_hijack_picker_ignores_anyone_else(self):
+        general = self.guild_channel(501, "general")
+        self.guild.channels = [general]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True):
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="secret")
+        picker = ix.last["view"]
+
+        bob = self.as_bob()
+        self.assertFalse(await picker.interaction_check(bob))
+        self.assertEqual(bob.last["content"], "Only the person who ran `/hijack` can pick a channel.")
+        self.assertTrue(bob.last["ephemeral"])
+        self.assertTrue(await picker.interaction_check(self.as_alice()))
+        self.assertFalse(picker.done)
+        self.assertEqual(general.sent, [])
+
+    async def test_hijack_picker_cancel_and_timeout_post_nothing(self):
+        general = self.guild_channel(501, "general")
+        self.guild.channels = [general]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True):
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="hello")
+            picker = ix.last["view"]
+        click = self.as_alice()
+        cancel = next(
+            child for child in picker.children if isinstance(child, self.owner_module.HijackCancelButton)
+        )
+        await cancel.callback(click)
+        self.assertTrue(picker.done)
+        self.assertEqual(click.last["kind"], "response.edit")
+        self.assertEqual(click.last_embed.title, "📨 Hijack cancelled")
+        self.assertTrue(picker.is_finished())
+        self.assertEqual(general.sent, [])
+
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True):
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="hello")
+            timed = ix.last["view"]
+        await timed.on_timeout()
+        self.assertTrue(timed.done)
+        self.assertTrue(timed.is_finished())
+        self.assertEqual(timed.children, [])
+        self.assertEqual(timed.message.sink[-1]["kind"], "message.edit")
+        self.assertEqual(timed.message.sink[-1]["embed"].title, "📨 Hijack timed out")
+        self.assertEqual(general.sent, [])
+        edits = len(timed.message.sink)
+        await timed.on_timeout()
+        self.assertEqual(len(timed.message.sink), edits)
+
+    async def test_hijack_picker_pages_through_many_channels(self):
+        channels = [
+            self.guild_channel(600 + index, f"room-{index:02d}", position=index)
+            for index in range(25)
+        ]
+        self.guild.channels = list(reversed(channels))
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True):
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="hello")
+            picker = ix.last["view"]
+
+        self.assertEqual(picker.page_count, 2)
+        self.assertEqual(picker.channels, channels)
+        self.assertEqual(len(self.channel_buttons(picker)), 20)
+        self.assertTrue(self.picker_page_button(picker, "Previous").disabled)
+        self.assertFalse(self.picker_page_button(picker, "Next").disabled)
+        self.assertIn("Page 1 of 2", picker.build_embed().footer.text)
+        self.assertIn("25 channel(s)", picker.build_embed().footer.text)
+
+        click = self.as_alice()
+        await self.picker_page_button(picker, "Next").callback(click)
+        self.assertEqual(picker.page, 1)
+        self.assertEqual(
+            [button.channel for button in self.channel_buttons(picker)], channels[20:]
+        )
+        self.assertFalse(self.picker_page_button(picker, "Previous").disabled)
+        self.assertTrue(self.picker_page_button(picker, "Next").disabled)
+        self.assertEqual(click.last["kind"], "response.edit")
+        self.assertIn("Page 2 of 2", click.last_embed.footer.text)
+
+        await self.picker_page_button(picker, "Previous").callback(self.as_alice())
+        self.assertEqual(picker.page, 0)
+        self.assertEqual(
+            [button.channel for button in self.channel_buttons(picker)], channels[:20]
+        )
+
+    async def test_hijack_picker_previews_text_or_attachment(self):
+        self.guild.channels = [self.guild_channel(501, "general")]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True):
+            ix = await self.call(
+                self.owner_cog,
+                "hijack",
+                self.as_alice(),
+                attachment=FakeAttachment("meme.png"),
+            )
+            self.assertIn("[attachment: meme.png]", ix.last_embed.description)
+            self.assertIn("Page 1 of 1", ix.last_embed.footer.text)
+            self.assertIn("1 channel(s)", ix.last_embed.footer.text)
+
+            ix = await self.call(
+                self.owner_cog, "hijack", self.as_alice(), text="x" * 250
+            )
+            description = ix.last_embed.description
+            self.assertNotIn("x" * 200, description)
+            self.assertIn("x" * 199 + "…", description)
+
+    async def test_hijack_picker_keeps_reply_mode_for_the_clicked_channel(self):
+        general = self.guild_channel(501, "general")
+        second = self.guild_channel(502, "memes")
+        self.guild.channels = [general, second]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True), mock.patch.object(
+            config, "HIJACK_TYPE_DELAY", (0, 0)
+        ):
+            self.owner_cog.reply_target = FakeRightClickMessage(second)
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="reply here")
+            self.assertIsNone(self.owner_cog.reply_target, "reply mode is one-shot")
+            picker = ix.last["view"]
+            click = self.as_alice()
+            await next(
+                button for button in self.channel_buttons(picker) if button.channel is second
+            ).callback(click)
+            posted = second.sent[-1]
+            self.assertEqual(posted["content"], "reply here")
+            self.assertIsInstance(posted["reference"], discord.MessageReference)
+            self.assertEqual(posted["reference"].message_id, 77)
+            self.assertEqual(general.sent, [])
+
+            self.owner_cog.reply_target = FakeRightClickMessage(general)
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="plain")
+            picker = ix.last["view"]
+            click = self.as_alice()
+            await next(
+                button for button in self.channel_buttons(picker) if button.channel is second
+            ).callback(click)
+        self.assertEqual(second.sent[-1]["content"], "plain")
+        self.assertIsNone(second.sent[-1]["reference"])
+        self.assertIsNone(self.owner_cog.reply_target)
+
+    async def test_hijack_picker_reports_an_unreachable_channel(self):
+        locked = self.guild_channel(501, "locked")
+
+        async def boom(content=None, **kwargs):
+            raise discord.HTTPException(
+                SimpleNamespace(status=403, reason="Missing Access"), "no access"
+            )
+
+        locked.send = boom
+        self.guild.channels = [locked]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True), mock.patch.object(
+            config, "HIJACK_TYPE_DELAY", (0, 0)
+        ):
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="hello")
+            picker = ix.last["view"]
+            click = self.as_alice()
+            await self.channel_buttons(picker)[0].callback(click)
+        self.assertTrue(picker.done)
+        self.assertTrue(picker.is_finished())
+        self.assertIn("Hijack failed", click.last_embed.title)
+        self.assertIn("Couldn't post", click.last_embed.description)
+
+    async def test_hijack_picker_falls_back_when_there_is_nothing_to_pick(self):
+        category = self.guild_channel(
+            503, "Info", ctype=discord.ChannelType.category
+        )
+        self.guild.channels = [category]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", True), mock.patch.object(
+            config, "HIJACK_TYPE_DELAY", (0, 0)
+        ):
+            ix = await self.call(self.owner_cog, "hijack", self.as_alice(), text="fallback")
+        self.assertEqual(ix.last["kind"], "response")
+        self.assertIn("Message sent", ix.last["content"])
+        self.assertTrue(ix.last["ephemeral"])
+        self.assertEqual(ix.channel.sent[-1]["content"], "fallback")
 
     # --------------------------------------------------- delete message menu
 

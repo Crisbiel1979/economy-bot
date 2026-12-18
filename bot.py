@@ -46,7 +46,7 @@ def _permission_key(entry: dict) -> tuple[int, str]:
     return int(entry.get("type", 0)), str(entry.get("id"))
 
 HELP_SECTIONS = (
-    ("💼 Economy", "/balance, /deposit, /withdraw, /pay, /daily, /work, /leaderboard"),
+    ("💼 Economy", "/balance, /deposit, /withdraw, /pay, /daily, /work, /fish, /leaderboard"),
     ("🛒 Shop", "/shop, /buy, /sell, /inventory, /use, /iteminfo"),
     ("🎲 Risk it", "/gamble, /crime, /heist, /rob"),
     ("🔨 Auction", "/auction create, /auction list, /auction bid, /auction cancel"),

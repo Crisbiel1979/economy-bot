@@ -23,6 +23,17 @@ MAX_AMOUNT = 1_000_000_000
 MAX_QTY = 100
 HIJACK_FAILED = "❌ Couldn't post that here - the bot has no access to this channel."
 HIJACK_CURSOR = "\N{LEFT HALF BLOCK}"
+HIJACK_PICKER_PER_PAGE = 20
+HIJACK_PICKER_COLUMNS = 5
+HIJACK_PICKER_TIMEOUT = 180.0
+HIJACK_CHANNEL_TYPES = (
+    discord.ChannelType.text,
+    discord.ChannelType.news,
+    discord.ChannelType.voice,
+    discord.ChannelType.stage_voice,
+    discord.ChannelType.forum,
+    discord.ChannelType.media,
+)
 
 
 def owner_only():
@@ -1025,6 +1036,176 @@ def check_embed(result: dict[str, Any]) -> discord.Embed:
     return base_embed(title, "\n".join(lines), GREEN if healthy else RED)
 
 
+def hijack_channels(guild) -> list:
+    """Text-like channels in a server, ordered the way Discord lays them out."""
+    channels = [channel for channel in guild.channels if channel.type in HIJACK_CHANNEL_TYPES]
+    return sorted(channels, key=lambda channel: (channel.position, channel.name.lower()))
+
+
+class HijackChannelButton(discord.ui.Button):
+    """One destination channel: clicking it posts the hijacked message there."""
+
+    def __init__(self, *, channel, row: int) -> None:
+        super().__init__(label=channel_label(channel), style=discord.ButtonStyle.secondary, row=row)
+        self.channel = channel
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        picker: HijackChannelPicker = self.view
+        await picker.deliver(self.channel, interaction)
+
+
+class HijackPageButton(discord.ui.Button):
+    def __init__(self, *, delta: int, enabled: bool, row: int) -> None:
+        super().__init__(
+            label="Previous" if delta < 0 else "Next",
+            style=discord.ButtonStyle.primary,
+            disabled=not enabled,
+            row=row,
+        )
+        self.delta = delta
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        picker: HijackChannelPicker = self.view
+        picker.page += self.delta
+        picker.rebuild()
+        await picker.paint(interaction, picker.build_embed())
+
+
+class HijackCancelButton(discord.ui.Button):
+    def __init__(self, row: int) -> None:
+        super().__init__(label="Cancel", style=discord.ButtonStyle.danger, row=row)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        picker: HijackChannelPicker = self.view
+        await picker.cancel(interaction)
+
+
+class HijackChannelPicker(discord.ui.View):
+    """Ephemeral button picker: click a channel and the hijacked message lands there."""
+
+    def __init__(
+        self,
+        cog,
+        *,
+        owner_id: int,
+        channels: list,
+        text: str | None,
+        attachment,
+        reply_target=None,
+        timeout: float = HIJACK_PICKER_TIMEOUT,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.cog = cog
+        self.owner_id = owner_id
+        self.channels = channels
+        self.text = text
+        self.attachment = attachment
+        self.reply_target = reply_target
+        self.page = 0
+        self.done = False
+        self.message: discord.Message | None = None
+        self.rebuild()
+
+    @property
+    def page_count(self) -> int:
+        return max(1, -(-len(self.channels) // HIJACK_PICKER_PER_PAGE))
+
+    def rebuild(self) -> None:
+        self.clear_items()
+        if self.done:
+            return
+        self.page = min(max(0, self.page), self.page_count - 1)
+        start = self.page * HIJACK_PICKER_PER_PAGE
+        for offset, channel in enumerate(self.channels[start : start + HIJACK_PICKER_PER_PAGE]):
+            self.add_item(
+                HijackChannelButton(channel=channel, row=offset // HIJACK_PICKER_COLUMNS)
+            )
+        nav_row = HIJACK_PICKER_PER_PAGE // HIJACK_PICKER_COLUMNS
+        self.add_item(HijackPageButton(delta=-1, enabled=self.page > 0, row=nav_row))
+        self.add_item(
+            HijackPageButton(delta=1, enabled=self.page < self.page_count - 1, row=nav_row)
+        )
+        self.add_item(HijackCancelButton(row=nav_row))
+
+    def build_embed(self) -> discord.Embed:
+        preview = self.text or f"[attachment: {self.attachment.filename}]"
+        if len(preview) > 200:
+            preview = preview[:199] + "…"
+        embed = base_embed(
+            "📨 Hijack: pick a channel",
+            f"Where should this go?\n> {preview}\n\n"
+            "Click a channel below and the bot posts it there.",
+        )
+        embed.set_footer(
+            text=f"Page {self.page + 1} of {self.page_count} · {len(self.channels)} channel(s)"
+        )
+        return embed
+
+    async def paint(self, interaction: discord.Interaction, embed: discord.Embed) -> None:
+        if not interaction.response.is_done():
+            await interaction.response.edit_message(embed=embed, view=self)
+        elif self.message is not None:
+            await self.message.edit(embed=embed, view=self)
+
+    async def deliver(self, channel, interaction: discord.Interaction) -> None:
+        if self.done:
+            return
+        self.done = True
+        await self.paint(
+            interaction,
+            base_embed("📨 Sending...", f"Posting your message in {channel.mention}..."),
+        )
+        error = await self.cog._send_hijack(
+            interaction, channel, self.text, self.attachment, self.reply_target
+        )
+        self.rebuild()
+        if error:
+            embed = base_embed("❌ Hijack failed", error, RED)
+        else:
+            embed = base_embed("📨 Message sent", f"Posted in {channel.mention}.", GREEN)
+        try:
+            await interaction.edit_original_response(embed=embed, view=self)
+        except discord.HTTPException:
+            pass
+        self.stop()
+
+    async def cancel(self, interaction: discord.Interaction) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.rebuild()
+        await self.paint(
+            interaction,
+            base_embed("📨 Hijack cancelled", "Nothing was posted.", RED),
+        )
+        self.stop()
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        if interaction.user.id == self.owner_id:
+            return True
+        await interaction.response.send_message(
+            "Only the person who ran `/hijack` can pick a channel.", ephemeral=True
+        )
+        return False
+
+    async def on_timeout(self) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.rebuild()
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    embed=base_embed(
+                        "📨 Hijack timed out", "No channel was picked - nothing was posted.", RED
+                    ),
+                    view=self,
+                )
+            except discord.HTTPException:
+                pass
+        self.stop()
+
+
 class Owner(commands.Cog):
     owner = app_commands.Group(
         name="owner",
@@ -1316,6 +1497,7 @@ class Owner(commands.Cog):
             streak=0,
             last_daily=0,
             last_work=0,
+            last_fish=0,
             last_gamble=0,
             last_crime=0,
             last_rob=0,
@@ -1324,6 +1506,8 @@ class Owner(commands.Cog):
             jail_strikes=0,
             luck_charges=0,
             rigged_gamble=0,
+            bait_charges=0,
+            fish_jackpot=0,
         )
         cleared = await self.db.clear_inventory(user.id)
         await send(
@@ -1347,6 +1531,7 @@ class Owner(commands.Cog):
             user.id,
             last_daily=0,
             last_work=0,
+            last_fish=0,
             last_gamble=0,
             last_crime=0,
             last_rob=0,
@@ -1356,7 +1541,7 @@ class Owner(commands.Cog):
             interaction,
             success_embed(
                 "Cooldowns cleared",
-                f"{user.mention} can `/daily`, `/work`, `/crime`, `/rob` and `/heist` "
+                f"{user.mention} can `/daily`, `/work`, `/fish`, `/crime`, `/rob` and `/heist` "
                 f"again right now.",
             ),
             ephemeral=True,
@@ -1820,6 +2005,49 @@ class Owner(commands.Cog):
             while deadline <= elapsed:
                 deadline += interval
 
+    async def _send_hijack(
+        self,
+        interaction: discord.Interaction,
+        channel,
+        text: str | None,
+        attachment: discord.Attachment | None,
+        reply_target=None,
+    ) -> str | None:
+        """Post the hijacked message in a channel; returns HIJACK_FAILED or None."""
+        log.info(
+            "OWNER %s hijacked the bot: %s",
+            interaction.user,
+            text or f"[attachment: {attachment.filename}]",
+        )
+
+        reference = None
+        if reply_target is not None:
+            if reply_target.channel.id == channel.id:
+                reference = discord.MessageReference.from_message(reply_target)
+            else:
+                log.info(
+                    "OWNER %s: reply target is in another channel, posting normally",
+                    interaction.user,
+                )
+
+        try:
+            file = await attachment.to_file() if attachment is not None else None
+            moments = self._type_schedule(text) if text else []
+            if moments and moments[-1] > 0:
+                message = await channel.send(HIJACK_CURSOR, reference=reference, file=file)
+                try:
+                    await self._type_out(message, text, moments)
+                except discord.HTTPException:
+                    log.info(
+                        "OWNER %s: hijack stopped typing early, the message stays as posted",
+                        interaction.user,
+                    )
+            else:
+                await channel.send(text or None, reference=reference, file=file)
+        except (discord.HTTPException, OSError):
+            return HIJACK_FAILED
+        return None
+
     @app_commands.command(name="hijack", description="Make the bot post whatever you want in this channel")
     @app_commands.describe(
         text="What the bot should say (optional if you attach something)",
@@ -1841,42 +2069,33 @@ class Owner(commands.Cog):
             )
             return
 
-        await send(interaction, content="📨 Message sent", ephemeral=True)
-        log.info(
-            "OWNER %s hijacked the bot: %s",
-            interaction.user,
-            text or f"[attachment: {attachment.filename}]",
-        )
+        if config.HIJACK_CHANNEL_PICKER and interaction.guild is not None:
+            channels = hijack_channels(interaction.guild)
+            if channels:
+                reply_target, self.reply_target = self.reply_target, None
+                view = HijackChannelPicker(
+                    self,
+                    owner_id=interaction.user.id,
+                    channels=channels,
+                    text=text,
+                    attachment=attachment,
+                    reply_target=reply_target,
+                )
+                await send(interaction, view.build_embed(), view=view, ephemeral=True)
+                view.message = await interaction.original_response()
+                log.info("OWNER %s opened the hijack channel picker", interaction.user)
+                return
 
+        await send(interaction, content="📨 Message sent", ephemeral=True)
         channel = interaction.channel
         if channel is None:
             await interaction.edit_original_response(content=HIJACK_FAILED)
             return
 
-        reference = None
-        if self.reply_target is not None:
-            if self.reply_target.channel.id == interaction.channel_id:
-                reference = discord.MessageReference.from_message(self.reply_target)
-            else:
-                log.info("OWNER %s: reply target is in another channel, posting normally", interaction.user)
-            self.reply_target = None
-
-        try:
-            file = await attachment.to_file() if attachment is not None else None
-            moments = self._type_schedule(text) if text else []
-            if moments and moments[-1] > 0:
-                message = await channel.send(HIJACK_CURSOR, reference=reference, file=file)
-                try:
-                    await self._type_out(message, text, moments)
-                except discord.HTTPException:
-                    log.info(
-                        "OWNER %s: hijack stopped typing early, the message stays as posted",
-                        interaction.user,
-                    )
-            else:
-                await channel.send(text or None, reference=reference, file=file)
-        except (discord.HTTPException, OSError):
-            await interaction.edit_original_response(content=HIJACK_FAILED)
+        reply_target, self.reply_target = self.reply_target, None
+        error = await self._send_hijack(interaction, channel, text, attachment, reply_target)
+        if error is not None:
+            await interaction.edit_original_response(content=error)
 
 
 @app_commands.context_menu(name="Hijack Reply")

@@ -279,6 +279,123 @@ def break_ramp_text() -> str:
     )
 
 
+# --------------------------------------------------------------------------- fish
+
+FISH_MISS = {
+    "key": "boot",
+    "name": "Old Boot",
+    "emoji": "🥾",
+    "chance": 0.14,
+    "low": 0,
+    "high": 0,
+    "tier": "Miss",
+}
+
+FISH_CATCHES = (
+    {"key": "minnow", "name": "Minnow", "emoji": "🐟", "chance": 0.36, "low": 40, "high": 90, "tier": "Common"},
+    {"key": "salmon", "name": "Salmon", "emoji": "🐠", "chance": 0.24, "low": 90, "high": 180, "tier": "Uncommon"},
+    {"key": "tuna", "name": "Tuna", "emoji": "🍣", "chance": 0.15, "low": 180, "high": 360, "tier": "Rare"},
+    {"key": "swordfish", "name": "Swordfish", "emoji": "🗡️", "chance": 0.08, "low": 360, "high": 720, "tier": "Epic"},
+    {"key": "golden_koi", "name": "Golden Koi", "emoji": "🌟", "chance": 0.024, "low": 900, "high": 1800, "tier": "Legendary"},
+    {"key": "baby_kraken", "name": "Baby Kraken", "emoji": "🐙", "chance": 0.005, "low": 2500, "high": 5000, "tier": "Mythical"},
+    {"key": "moonfish", "name": "Moonfish", "emoji": "🌙", "chance": 0.001, "low": 8000, "high": 15000, "tier": "Secret"},
+)
+
+FISH_TRIDENT_BOOST = {
+    "Common": 0.5,
+    "Uncommon": 1.0,
+    "Rare": 1.5,
+    "Epic": 2.0,
+    "Legendary": 3.0,
+    "Mythical": 3.0,
+    "Secret": 3.0,
+}
+FISH_NET_BONUS = 0.25
+FISH_TRIDENT_BONUS = 1.0
+FISH_BAIT_CHARGES = 3
+FISH_MOONWATER_CHARGES = 4
+FISH_KRAKEN_JACKPOT = 50_000
+
+FISH_ITEM_DROPS = (
+    ("worm_bait", 0.08),
+    ("coffee", 0.06),
+    ("fishing_net", 0.025),
+    ("moonwater_vial", 0.004),
+    ("poseidon_trident", 0.003),
+    ("kraken_scale", 0.001),
+    ("vip_card", 0.001),
+)
+
+
+def _weighted_fish(entries: list[dict], rng=DEFAULT_RNG) -> dict:
+    total = sum(entry["chance"] for entry in entries)
+    roll = rng.random() * total
+    upto = 0.0
+    for entry in entries:
+        upto += entry["chance"]
+        if roll < upto:
+            return entry
+    return entries[-1]
+
+
+def fish_catch(
+    rng=DEFAULT_RNG,
+    *,
+    bait: bool = False,
+    trident: bool = False,
+    jackpot: bool = False,
+) -> dict:
+    """Pick what comes out of the water on one `/fish` cast."""
+    if jackpot:
+        return {
+            "key": "kraken",
+            "name": "Kraken",
+            "emoji": "🐙",
+            "tier": "Secret",
+            "coins": FISH_KRAKEN_JACKPOT,
+            "caught": True,
+        }
+    entries: list[dict] = []
+    if not bait:
+        miss = dict(FISH_MISS)
+        if trident:
+            miss["chance"] *= 0.5
+        entries.append(miss)
+    for catch in FISH_CATCHES:
+        entry = dict(catch)
+        if trident:
+            entry["chance"] *= FISH_TRIDENT_BOOST[entry["tier"]]
+        entries.append(entry)
+    entry = _weighted_fish(entries, rng)
+    caught = entry["key"] != FISH_MISS["key"]
+    return {
+        "key": entry["key"],
+        "name": entry["name"],
+        "emoji": entry["emoji"],
+        "tier": entry["tier"],
+        "coins": rng.randint(entry["low"], entry["high"]) if caught else 0,
+        "caught": caught,
+    }
+
+
+def fish_payout(coins: int, *, net: bool = False, trident: bool = False) -> int:
+    """What the dock pays after your fishing gear adds its cut."""
+    bonus = (FISH_NET_BONUS if net else 0.0) + (FISH_TRIDENT_BONUS if trident else 0.0)
+    return round(coins * (1.0 + bonus))
+
+
+def fish_item_drop(rng=DEFAULT_RNG, *, trident: bool = False) -> str | None:
+    """A piece of gear snagged alongside the catch, if any."""
+    scale = 2.0 if trident else 1.0
+    roll = rng.random()
+    upto = 0.0
+    for item_id, chance in FISH_ITEM_DROPS:
+        upto += chance * scale
+        if roll < upto:
+            return item_id
+    return None
+
+
 # --------------------------------------------------------------------------- shop
 
 SELL_RATE = 0.50

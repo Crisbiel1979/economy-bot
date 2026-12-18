@@ -14,6 +14,12 @@ BACKUP_DIR = os.getenv("BACKUP_DIR", "backups/data")
 BACKUP_GIT_REMOTE = os.getenv("BACKUP_GIT_REMOTE", "")
 BACKUP_SHARED_BRANCH = os.getenv("BACKUP_SHARED_BRANCH", "economy")
 AUTOSAVE_SECONDS = max(0, int(os.getenv("AUTOSAVE_SECONDS", "300") or 0))
+HIJACK_CHANNEL_PICKER = os.getenv("HIJACK_CHANNEL_PICKER", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 OWNER_IDS: set[int] = {
     int(part.strip())
@@ -46,6 +52,7 @@ DAILY_STREAK_WINDOW = 44 * 60 * 60
 DAILY_STREAK_BONUS = 50
 DAILY_STREAK_CAP = 7
 WORK_COOLDOWN = 5 * 60
+FISH_COOLDOWN = 5 * 60
 CRIME_COOLDOWN = 3 * 60
 ROB_COOLDOWN = 10 * 60
 HEIST_COOLDOWN = 15 * 60
@@ -85,6 +92,33 @@ ITEMS = {
         "mythical": False,
         "secret": False,
         "description": "Cuts whatever is left of your `/work` cooldown in half. `/use energy_drink`",
+    },
+    "coffee": {
+        "name": "Hot Coffee",
+        "emoji": "☕",
+        "price": 300,
+        "usable": True,
+        "mythical": False,
+        "secret": False,
+        "description": "Cuts whatever is left of your `/fish` cooldown in half. `/use coffee`",
+    },
+    "worm_bait": {
+        "name": "Worm Bait",
+        "emoji": "🪱",
+        "price": 350,
+        "usable": True,
+        "mythical": False,
+        "secret": False,
+        "description": "Your next 3 `/fish` casts are guaranteed bites. `/use worm_bait`",
+    },
+    "fishing_net": {
+        "name": "Fishing Net",
+        "emoji": "🕸️",
+        "price": 1800,
+        "usable": False,
+        "mythical": False,
+        "secret": False,
+        "description": "Auto-equips: every `/fish` catch pays +25% more buebs.",
     },
     "body_armor": {
         "name": "Body Armor",
@@ -138,7 +172,25 @@ ITEMS = {
         "usable": True,
         "mythical": True,
         "secret": False,
-        "description": "Mythical. Clears every cooldown at once: /daily, /work, /crime, /rob and /heist.",
+        "description": "Mythical. Clears every cooldown at once: /daily, /work, /fish, /crime, /rob and /heist.",
+    },
+    "moonwater_vial": {
+        "name": "Moonwater Vial",
+        "emoji": "🌙",
+        "price": 28000,
+        "usable": True,
+        "mythical": True,
+        "secret": False,
+        "description": "Mythical. Clears every cooldown at once and stocks your next 4 `/fish` casts with guaranteed bites.",
+    },
+    "poseidon_trident": {
+        "name": "Poseidon's Trident",
+        "emoji": "🔱",
+        "price": 36000,
+        "usable": False,
+        "mythical": True,
+        "secret": False,
+        "description": "Mythical. Auto-equips: adds +100% buebs to every `/fish` catch and reels in rarer fish.",
     },
     "loaded_dice": {
         "name": "Loaded Dice",
@@ -148,6 +200,24 @@ ITEMS = {
         "mythical": True,
         "secret": True,
         "description": "Secret. Weights a single roll: your next /gamble wins every time.",
+    },
+    "kraken_scale": {
+        "name": "Kraken Scale",
+        "emoji": "🐙",
+        "price": 65000,
+        "usable": True,
+        "mythical": True,
+        "secret": True,
+        "description": "Secret. Calls the kraken: your next `/fish` is a guaranteed jackpot. `/use kraken_scale`",
+    },
+    "vip_card": {
+        "name": "VIP Card",
+        "emoji": "💳",
+        "price": 60000,
+        "usable": False,
+        "mythical": True,
+        "secret": True,
+        "description": "Secret. Auto-equips: deposits into your bank skip the 1% bank tax.",
     },
     "ak47": {
         "name": "AK-47",
