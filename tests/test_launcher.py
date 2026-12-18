@@ -1,10 +1,12 @@
 """Tests for the single-file launcher (env, validation, refresh, restart, relaunch)."""
 
+import asyncio
 import importlib
 import os
 import queue
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import ClassVar
@@ -515,6 +517,84 @@ class RestartTests(EnvIsolatedTestCase):
 
         self.assertEqual(stub.restart_button.state, "normal")
         self.assertEqual(stub.stop_button.state, "disabled")
+
+
+class FreshBotStartTests(EnvIsolatedTestCase):
+    def test_drop_project_modules_forgets_code_but_keeps_libraries(self):
+        names = (
+            "backups",
+            "bot",
+            "config",
+            "database",
+            "mechanics",
+            "utils",
+            "cogs",
+            "cogs.economy",
+            "cogs.owner",
+        )
+        stash = {name: sys.modules.get(name) for name in names}
+        for name in names:
+            sys.modules[name] = types.ModuleType(name)
+
+        def restore():
+            for name, module in stash.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
+        self.addCleanup(restore)
+        sys_module = sys.modules["sys"]
+
+        start_bot.drop_project_modules()
+
+        for name in names:
+            self.assertNotIn(name, sys.modules)
+        self.assertIs(sys.modules["sys"], sys_module)
+
+    def test_starting_the_bot_reloads_the_env_and_imports_fresh_code(self):
+        events = []
+        original_bot = sys.modules.get("bot")
+        original_load = start_bot.load_env_file
+        original_drop = start_bot.drop_project_modules
+
+        def restore():
+            if original_bot is None:
+                sys.modules.pop("bot", None)
+            else:
+                sys.modules["bot"] = original_bot
+
+        self.addCleanup(restore)
+        self.addCleanup(setattr, start_bot, "load_env_file", original_load)
+        self.addCleanup(setattr, start_bot, "drop_project_modules", original_drop)
+
+        fake_bot = types.ModuleType("bot")
+
+        class FakeEconomyBot:
+            async def __aenter__(self):
+                events.append("enter")
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def start(self, token):
+                events.append(("start", token))
+
+        fake_bot.EconomyBot = FakeEconomyBot
+        start_bot.load_env_file = lambda: events.append("env")
+
+        def fake_drop():
+            events.append("drop")
+            sys.modules["bot"] = fake_bot
+
+        start_bot.drop_project_modules = fake_drop
+        sys.modules.pop("bot", None)
+
+        runner = start_bot.BotThread(queue.Queue(), "abc.def.ghi")
+        asyncio.run(runner._main())
+
+        self.assertEqual(events, ["env", "drop", "enter", ("start", "abc.def.ghi")])
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ Edited .env or start_bot.py by hand? Press "Refresh" - it reloads the settings,
 closes this window and opens a fresh one built from the newest code. A bot that
 was running is stopped first and started again in the new launcher.
 Changed code or settings? Press "Restart Bot" - it reloads the settings and
-stops + starts the bot in one go.
+code, then stops + starts the bot in one go.
 
 Run it with:  python start_bot.py
 """
@@ -103,6 +103,23 @@ def missing_dependencies() -> list[str]:
     return missing
 
 
+PROJECT_MODULES = ("backups", "bot", "config", "database", "mechanics", "utils")
+
+
+def load_env_file() -> None:
+    """Push the current .env into the process environment, overriding stale values."""
+    from dotenv import load_dotenv
+
+    load_dotenv(ENV_FILE, override=True)
+
+
+def drop_project_modules() -> None:
+    """Forget project modules so the next import reads the files on disk."""
+    for name in list(sys.modules):
+        if name in PROJECT_MODULES or name == "cogs" or name.startswith("cogs."):
+            sys.modules.pop(name, None)
+
+
 def apply_env_to_config() -> None:
     """Push the current .env into the process environment and reload config.
 
@@ -112,9 +129,7 @@ def apply_env_to_config() -> None:
     """
     if "config" not in sys.modules:
         return
-    from dotenv import load_dotenv
-
-    load_dotenv(ENV_FILE, override=True)
+    load_env_file()
     importlib.reload(sys.modules["config"])
 
 
@@ -197,6 +212,8 @@ class BotThread(threading.Thread):
                 self.loop = None
 
     async def _main(self) -> None:
+        load_env_file()
+        drop_project_modules()
         import bot as bot_module
 
         if self.stop_requested:
