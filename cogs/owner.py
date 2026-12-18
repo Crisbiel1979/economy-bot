@@ -2052,6 +2052,7 @@ class Owner(commands.Cog):
     @app_commands.describe(
         text="What the bot should say (optional if you attach something)",
         attachment="An image or file to post (optional)",
+        channelpicker="Pick a destination channel from a private list instead of posting here",
     )
     @app_commands.default_permissions(administrator=True)
     @owner_only()
@@ -2060,6 +2061,7 @@ class Owner(commands.Cog):
         interaction: discord.Interaction,
         text: str | None = None,
         attachment: discord.Attachment | None = None,
+        channelpicker: bool = False,
     ) -> None:
         if text is None and attachment is None:
             await send(
@@ -2069,7 +2071,7 @@ class Owner(commands.Cog):
             )
             return
 
-        if config.HIJACK_CHANNEL_PICKER and interaction.guild is not None:
+        if (channelpicker or config.HIJACK_CHANNEL_PICKER) and interaction.guild is not None:
             channels = hijack_channels(interaction.guild)
             if channels:
                 reply_target, self.reply_target = self.reply_target, None

@@ -4353,6 +4353,53 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         await picker.deliver(voice, self.as_alice())
         self.assertEqual(len(voice.sent), before)
 
+    async def test_hijack_channelpicker_option_opens_the_picker_even_when_config_is_off(self):
+        general = self.guild_channel(501, "general")
+        memes = self.guild_channel(502, "memes")
+        self.guild.channels = [general, memes]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", False):
+            ix = await self.call(
+                self.owner_cog,
+                "hijack",
+                self.as_alice(),
+                text="testing",
+                channelpicker=True,
+            )
+        self.assertEqual(ix.last["kind"], "response")
+        self.assertTrue(ix.last["ephemeral"])
+        self.assertIn("pick a channel", ix.last_embed.title)
+        self.assertEqual(ix.last["view"].channels, [general, memes])
+        self.assertEqual(ix.channel.sent, [])
+        self.assertEqual(general.sent, [])
+
+    async def test_hijack_posts_directly_when_channelpicker_is_not_requested(self):
+        self.guild.channels = [self.guild_channel(501, "general")]
+        with mock.patch.object(config, "HIJACK_CHANNEL_PICKER", False), mock.patch.object(
+            config, "HIJACK_TYPE_DELAY", (0, 0)
+        ):
+            ix = await self.call(
+                self.owner_cog,
+                "hijack",
+                self.as_alice(),
+                text="testing",
+                channelpicker=False,
+            )
+        self.assertIn("Message sent", ix.last["content"])
+        self.assertIsNone(ix.last.get("view"))
+        self.assertEqual(ix.channel.sent[-1]["content"], "testing")
+
+    async def test_hijack_command_exposes_the_channelpicker_parameter(self):
+        command = self.owner_cog.hijack
+        self.assertEqual(
+            [parameter.name for parameter in command.parameters],
+            ["text", "attachment", "channelpicker"],
+        )
+        flag = command.get_parameter("channelpicker")
+        self.assertIs(flag.type, discord.AppCommandOptionType.boolean)
+        self.assertFalse(flag.required)
+        self.assertFalse(flag.default)
+        self.assertIn("channel", flag.description.lower())
+
     async def test_hijack_picker_ignores_anyone_else(self):
         general = self.guild_channel(501, "general")
         self.guild.channels = [general]
